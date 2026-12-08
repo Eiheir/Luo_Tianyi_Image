@@ -4,19 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const kDefaultOwner = 'Eiheir';
-const kDefaultRepo = 'Luo_Tianyi_Image';
-const kDefaultBranch = 'main';
-const kDefaultCdnBase = 'https://img.xinchengp.cn';
-
 class AppSettings {
   const AppSettings({
-    this.owner = kDefaultOwner,
-    this.repo = kDefaultRepo,
-    this.branch = kDefaultBranch,
-    this.cdnBase = kDefaultCdnBase,
+    this.owner = '',
+    this.repo = '',
+    this.branch = '',
+    this.cdnBase = '',
     this.manifestUrl = '',
-    this.imageRoot = 'LTYpicture',
+    this.imageRoot = '',
     this.token = '',
   });
 
@@ -30,8 +25,18 @@ class AppSettings {
 
   bool get hasToken => token.trim().isNotEmpty;
   String get repoFullName => '$owner/$repo';
-  String get effectiveManifestUrl =>
-      manifestUrl.trim().isNotEmpty ? manifestUrl.trim() : '${cdnBase.trim()}/manifest.json';
+  bool get isConfigured =>
+      owner.trim().isNotEmpty &&
+      repo.trim().isNotEmpty &&
+      branch.trim().isNotEmpty &&
+      imageRoot.trim().isNotEmpty &&
+      (manifestUrl.trim().isNotEmpty || cdnBase.trim().isNotEmpty);
+  String get effectiveManifestUrl {
+    final manifest = manifestUrl.trim();
+    if (manifest.isNotEmpty) return manifest;
+    final cdn = cdnBase.trim().replaceAll(RegExp(r'/+$'), '');
+    return cdn.isEmpty ? '' : '$cdn/manifest.json';
+  }
 
   AppSettings copyWith({
     String? owner,
@@ -63,22 +68,12 @@ class AppSettings {
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
-        owner: (json['owner'] as String?)?.trim().isNotEmpty == true
-            ? json['owner'] as String
-            : kDefaultOwner,
-        repo: (json['repo'] as String?)?.trim().isNotEmpty == true
-            ? json['repo'] as String
-            : kDefaultRepo,
-        branch: (json['branch'] as String?)?.trim().isNotEmpty == true
-            ? json['branch'] as String
-            : kDefaultBranch,
-        cdnBase: (json['cdnBase'] as String?)?.trim().isNotEmpty == true
-            ? json['cdnBase'] as String
-            : kDefaultCdnBase,
-        manifestUrl: json['manifestUrl'] as String? ?? '',
-        imageRoot: (json['imageRoot'] as String?)?.trim().isNotEmpty == true
-            ? json['imageRoot'] as String
-            : 'LTYpicture',
+        owner: (json['owner'] as String? ?? '').trim(),
+        repo: (json['repo'] as String? ?? '').trim(),
+        branch: (json['branch'] as String? ?? '').trim(),
+        cdnBase: (json['cdnBase'] as String? ?? '').trim(),
+        manifestUrl: (json['manifestUrl'] as String? ?? '').trim(),
+        imageRoot: (json['imageRoot'] as String? ?? '').trim(),
       );
 }
 
@@ -86,12 +81,20 @@ class SettingsRepository {
   SettingsRepository({FlutterSecureStorage? secure})
       : _secure = secure ?? const FlutterSecureStorage();
 
-  static const _prefsKey = 'lty.settings.v1';
+  static const _prefsKey = 'lty.settings.v2';
+  static const _legacyPrefsKey = 'lty.settings.v1';
   static const _tokenKey = 'lty.github.token';
   final FlutterSecureStorage _secure;
 
   Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
+    // 旧版本内置过仓库/CDN 与 Token；升级时一次性清掉，避免继续携带旧图床信息。
+    if (prefs.containsKey(_legacyPrefsKey)) {
+      await prefs.remove(_legacyPrefsKey);
+      try {
+        await _secure.delete(key: _tokenKey);
+      } catch (_) {}
+    }
     AppSettings s = const AppSettings();
     final raw = prefs.getString(_prefsKey);
     if (raw != null && raw.isNotEmpty) {

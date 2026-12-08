@@ -37,6 +37,7 @@ class _LinkSheetState extends State<_LinkSheet> {
         repo: widget.settings.repo,
         branch: widget.settings.branch,
         cdnBase: widget.settings.cdnBase,
+        imageRoot: widget.settings.imageRoot,
         type: _route,
       );
 

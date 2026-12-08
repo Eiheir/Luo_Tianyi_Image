@@ -36,7 +36,7 @@ class CdnApi {
     try {
       final body = jsonDecode(utf8.decode(res.bodyBytes));
       if (body is! Map<String, dynamic>) throw const FormatException('manifest 不是对象');
-      return RemoteManifest.fromJson(body);
+      return RemoteManifest.fromJson(body, imageRoot: settings.imageRoot);
     } catch (e) {
       throw CdnException('图片清单格式错误：$e');
     }

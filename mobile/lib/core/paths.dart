@@ -1,4 +1,3 @@
-const kImageRoot = 'LTYpicture';
 const kWallpaperDir = 'wallpapers&illustration';
 const kEmoticonDir = 'emoticon';
 const kTemporaryDir = '$kWallpaperDir/temporary';
@@ -30,14 +29,26 @@ String dirOf(String rel) {
   return parts.length <= 1 ? '' : parts.sublist(0, parts.length - 1).join('/');
 }
 
-/// manifest/GitHub 里的仓库路径（LTYpicture/...）→ 图库相对路径
-String relOfRepoPath(String repoPath, {String imageRoot = kImageRoot}) {
-  var p = repoPath;
-  if (p.startsWith('$imageRoot/')) p = p.substring(imageRoot.length + 1);
+String _normalizeRoot(String imageRoot) =>
+    imageRoot.trim().replaceAll(RegExp(r'^/+|/+$'), '');
+
+/// manifest/GitHub 里的仓库路径（图片目录/...）→ 图库相对路径
+String relOfRepoPath(String repoPath, {required String imageRoot}) {
+  final root = _normalizeRoot(imageRoot);
+  var p = repoPath.trim().replaceFirst(RegExp(r'^/+'), '');
+  if (root.isNotEmpty) {
+    if (p == root) return '';
+    if (p.startsWith('$root/')) p = p.substring(root.length + 1);
+  }
   return p;
 }
 
-String repoPathOf(String rel, {String imageRoot = kImageRoot}) => '$imageRoot/$rel';
+String repoPathOf(String rel, {required String imageRoot}) {
+  final root = _normalizeRoot(imageRoot);
+  final r = rel.trim().replaceFirst(RegExp(r'^/+'), '');
+  if (root.isEmpty) return r;
+  return r.isEmpty ? root : '$root/$r';
+}
 
 String categoryOf(String rel) {
   final dir = dirOf(rel);
@@ -113,9 +124,10 @@ String linkFor({
   required String repo,
   required String branch,
   required String cdnBase,
+  required String imageRoot,
   String type = 'jsdelivr',
 }) {
-  final rp = repoPathOf(rel);
+  final rp = repoPathOf(rel, imageRoot: imageRoot);
   switch (type) {
     case 'raw':
       return 'https://raw.githubusercontent.com/$owner/$repo/$branch/$rp';

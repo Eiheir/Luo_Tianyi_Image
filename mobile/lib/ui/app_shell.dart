@@ -55,6 +55,10 @@ class AppShell extends ConsumerWidget {
       );
     }
 
+    final current = settings.valueOrNull;
+    if (current == null) return const SizedBox.shrink();
+    if (!current.isConfigured) return const SettingsPage();
+
     final index = ref.watch(tabIndexProvider);
     return Scaffold(
       body: IndexedStack(

@@ -8,13 +8,12 @@ Flutter Android 客户端，是 `manager/` Web 桌面管理器的移动端远程
 
 ```
 Flutter Android
-  ├─ 读：https://img.xinchengp.cn/manifest.json + /thumbs + /large
+  ├─ 读：设置页填写的 CDN /manifest.json + /thumbs + /large
   ├─ 写：GitHub REST / Git Data API（blob → tree → commit → ref）
   └─ Token：Android Keystore（flutter_secure_storage）
 ```
 
-- 默认仓库：`Eiheir/Luo_Tianyi_Image@main`，图片目录 `LTYpicture/`
-- 默认 CDN：`https://img.xinchengp.cn`
+- **不预置任何图床信息**：首次启动需在设置页填写仓库 owner、仓库名、分支、图片目录，以及 CDN 基础地址或 Manifest URL
 - 浏览/复制链接不需要 Token
 - 上传、移动、删除、恢复、查重清理需要 GitHub Token（Fine-grained，Contents = Read and write）
 
@@ -58,7 +57,7 @@ flutter build apk --release --target-platform android-arm64
 
 ## 版本
 
-`pubspec.yaml` 的 `version: 1.0.1+10001`，versionCode = `MAJOR*10000 + MINOR*100 + PATCH`。
+`pubspec.yaml` 的 `version: 1.0.0+10000`，versionCode = `MAJOR*10000 + MINOR*100 + PATCH`。
 
 ## 与桌面版的差异 / 后续
 

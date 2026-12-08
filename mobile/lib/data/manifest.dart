@@ -1,5 +1,10 @@
 import '../core/paths.dart';
 
+String _joinCdn(String base, String path) {
+  final b = base.trim().replaceAll(RegExp(r'/+$'), '');
+  return b.isEmpty ? path : '$b/$path';
+}
+
 class RemoteImage {
   const RemoteImage({
     required this.rel,
@@ -13,7 +18,7 @@ class RemoteImage {
     this.repoPathOverride,
   });
 
-  /// 图库相对路径（不含 LTYpicture/）
+  /// 图库相对路径（不含配置的图片目录前缀）
   final String rel;
   final int size;
   final int width;
@@ -24,7 +29,7 @@ class RemoteImage {
   final bool animated;
   final String? repoPathOverride;
 
-  String get repoPath => repoPathOverride ?? repoPathOf(rel);
+  String get repoPath => repoPathOverride ?? rel;
   String get name => nameOf(rel);
   String get dir => dirOf(rel);
   String get category => categoryOf(rel);
@@ -59,24 +64,27 @@ class RemoteImage {
   String thumbUrl(String cdnBase) {
     if (thumb.startsWith('http://') || thumb.startsWith('https://')) return thumb;
     if (thumb.isEmpty) return originalUrl(cdnBase);
-    return '$cdnBase/$thumb';
+    return _joinCdn(cdnBase, thumb);
   }
 
   String largeUrl(String cdnBase) {
     if (large.startsWith('http://') || large.startsWith('https://')) return large;
     if (large.isEmpty) return originalUrl(cdnBase);
-    return '$cdnBase/$large';
+    return _joinCdn(cdnBase, large);
   }
 
-  String originalUrl(String cdnBase) => '$cdnBase/${repoPathOf(rel)}';
+  String originalUrl(String cdnBase) => _joinCdn(cdnBase, repoPath);
 
   String rawUrl(String owner, String repo, String branch) =>
-      'https://raw.githubusercontent.com/$owner/$repo/$branch/${repoPathOf(rel)}';
+      'https://raw.githubusercontent.com/$owner/$repo/$branch/$repoPath';
 
-  factory RemoteImage.fromManifest(Map<String, dynamic> json) {
+  factory RemoteImage.fromManifest(
+    Map<String, dynamic> json, {
+    required String imageRoot,
+  }) {
     final path = (json['path'] as String? ?? '').trim();
     return RemoteImage(
-      rel: relOfRepoPath(path),
+      rel: relOfRepoPath(path, imageRoot: imageRoot),
       size: (json['size'] as num?)?.toInt() ?? 0,
       width: (json['width'] as num?)?.toInt() ?? 0,
       height: (json['height'] as num?)?.toInt() ?? 0,
@@ -111,13 +119,16 @@ class RemoteManifest {
   final List<RemoteImage> images;
   final String source;
 
-  factory RemoteManifest.fromJson(Map<String, dynamic> json) {
+  factory RemoteManifest.fromJson(
+    Map<String, dynamic> json, {
+    required String imageRoot,
+  }) {
     final raw = json['images'];
     final images = <RemoteImage>[];
     if (raw is List) {
       for (final item in raw) {
         if (item is Map<String, dynamic>) {
-          final img = RemoteImage.fromManifest(item);
+          final img = RemoteImage.fromManifest(item, imageRoot: imageRoot);
           if (img.rel.isNotEmpty) images.add(img);
         }
       }

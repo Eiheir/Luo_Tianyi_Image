@@ -36,19 +36,37 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   AppSettings _formSettings() => AppSettings(
-        owner: _owner.text.trim().isEmpty ? kDefaultOwner : _owner.text.trim(),
-        repo: _repo.text.trim().isEmpty ? kDefaultRepo : _repo.text.trim(),
-        branch: _branch.text.trim().isEmpty ? kDefaultBranch : _branch.text.trim(),
-        cdnBase: _cdn.text.trim().isEmpty ? kDefaultCdnBase : _cdn.text.trim(),
+        owner: _owner.text.trim(),
+        repo: _repo.text.trim(),
+        branch: _branch.text.trim(),
+        cdnBase: _cdn.text.trim(),
         manifestUrl: _manifest.text.trim(),
-        imageRoot: _imageRoot.text.trim().isEmpty ? 'LTYpicture' : _imageRoot.text.trim(),
+        imageRoot: _imageRoot.text.trim(),
         token: _token.text.trim(),
       );
 
+  String? _validationError(AppSettings s) {
+    final missing = <String>[];
+    if (s.owner.isEmpty) missing.add('仓库 owner');
+    if (s.repo.isEmpty) missing.add('仓库名');
+    if (s.branch.isEmpty) missing.add('分支');
+    if (s.imageRoot.isEmpty) missing.add('图片目录');
+    if (s.cdnBase.isEmpty && s.manifestUrl.isEmpty) {
+      missing.add('CDN 基础地址或 Manifest URL');
+    }
+    return missing.isEmpty ? null : '请先填写：${missing.join('、')}';
+  }
+
   Future<void> _save() async {
+    final settings = _formSettings();
+    final error = _validationError(settings);
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
     setState(() => _saving = true);
     try {
-      await ref.read(settingsProvider.notifier).save(_formSettings());
+      await ref.read(settingsProvider.notifier).save(settings);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('设置已保存，正在重新加载远程图库')),
@@ -62,8 +80,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   Future<void> _test() async {
-    setState(() => _testing = true);
     final settings = _formSettings();
+    final error = _validationError(settings);
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
+    setState(() => _testing = true);
     try {
       final manifest = await CdnApi().fetchManifest(settings);
       String gitInfo = '未填写 Token，跳过 GitHub 权限测试';
@@ -134,6 +157,35 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 28),
         children: [
+          if (settings != null && !settings.isConfigured) ...[
+            Card(
+              color: Theme.of(context).colorScheme.primaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '首次使用：配置你的图床',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '应用不预置任何仓库或 CDN。填写仓库、图片目录和访问地址后，才能加载远程图库。',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
@@ -163,7 +215,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ],
                   ),
                   const SizedBox(height: 10),
-                  _field(_cdn, 'CDN 基础地址', hint: kDefaultCdnBase),
+                  _field(_cdn, 'CDN 基础地址', hint: 'https://你的图床域名'),
                   const SizedBox(height: 10),
                   _field(_manifest, 'Manifest URL（可选，留空用 CDN/manifest.json）'),
                 ],

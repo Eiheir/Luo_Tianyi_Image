@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:lty_manager/core/paths.dart';
+import 'package:lty_manager/core/settings.dart';
 import 'package:lty_manager/ui/theme.dart';
 
 void main() {
@@ -24,5 +25,20 @@ void main() {
     expect(classifyBySize(1080, 1920), 'shu');
     expect(classifyBySize(512, 512), 'avatar');
     expect(nextNumber(['0001.jpg', '0007.png']), 8);
+  });
+
+  test('默认不携带图床信息，图片目录可配置', () {
+    const s = AppSettings();
+    expect(s.isConfigured, isFalse);
+    expect(s.owner, isEmpty);
+    expect(s.repo, isEmpty);
+    expect(s.cdnBase, isEmpty);
+    expect(s.imageRoot, isEmpty);
+    expect(s.effectiveManifestUrl, isEmpty);
+    expect(AppSettings.fromJson(const {}).owner, isEmpty);
+
+    const rel = 'wallpapers&illustration/heng/0001.jpg';
+    expect(repoPathOf(rel, imageRoot: 'pics'), 'pics/$rel');
+    expect(relOfRepoPath('pics/$rel', imageRoot: 'pics'), rel);
   });
 }

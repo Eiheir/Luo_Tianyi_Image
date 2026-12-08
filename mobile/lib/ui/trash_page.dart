@@ -71,7 +71,7 @@ class _TrashPageState extends ConsumerState<TrashPage> {
     if (service == null || settings == null) return;
     final ok = await _confirm(
       '恢复 ${entries.length} 张',
-      '把所选图片移回 LTYpicture/ 原路径；路径被占用时会自动改号。',
+      '把所选图片移回原路径；路径被占用时会自动改号。',
       '恢复',
     );
     if (!ok) return;
