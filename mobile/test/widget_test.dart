@@ -1,0 +1,28 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:lty_manager/core/paths.dart';
+import 'package:lty_manager/ui/theme.dart';
+
+void main() {
+  testWidgets('浅色/深色主题可构建', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: buildLtyTheme(Brightness.light),
+      darkTheme: buildLtyTheme(Brightness.dark),
+      home: const Scaffold(body: Text('洛佬の美图')),
+    ));
+    expect(find.text('洛佬の美图'), findsOneWidget);
+  });
+
+  test('分类与路径推导', () {
+    expect(categoryOf('wallpapers&illustration/heng/0001.jpg'), 'heng');
+    expect(categoryOf('wallpapers&illustration/shu/0001.jpg'), 'shu');
+    expect(categoryOf('wallpapers&illustration/avatar/0001.jpg'), 'avatar');
+    expect(categoryOf('emoticon/流光/001.gif'), 'emoticon');
+    expect(themeOf('emoticon/流光/001.gif'), '流光');
+    expect(classifyBySize(1920, 1080), 'heng');
+    expect(classifyBySize(1080, 1920), 'shu');
+    expect(classifyBySize(512, 512), 'avatar');
+    expect(nextNumber(['0001.jpg', '0007.png']), 8);
+  });
+}

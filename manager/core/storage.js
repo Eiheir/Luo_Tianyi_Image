@@ -95,19 +95,8 @@ function buildStats(index, cfg) {
   const capMain = Math.pow(10, cfg.naming.padding) - 1;    // 主图编号上限 9999
   const capEmo = Math.pow(10, cfg.naming.emoticonPadding) - 1; // 表情包上限 999
 
-  // 近 12 个月新增趋势（按文件修改时间聚合；在服务端算，避免前端依赖图片列表是否已加载）
-  const now = new Date();
-  const monthly = [];
-  for (let i = 11; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    monthly.push({
-      key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`,
-      label: `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`,
-      count: 0,
-      size: 0
-    });
-  }
-  const monthMap = new Map(monthly.map((m) => [m.key, m]));
+  // 全部月份新增趋势（按文件修改时间聚合；在服务端算，避免前端依赖图片列表是否已加载）
+  const monthMap = new Map(); // key -> { key, label, count, size }
 
   for (const [rel, it] of Object.entries(index.items)) {
     const cat = categoryOf(rel, cfg);
@@ -134,9 +123,50 @@ function buildStats(index, cfg) {
     latest.push({ rel, category: cat, mtime: it.mtime, size: it.size });
 
     const md = new Date(it.mtime);
+    if (!Number.isFinite(md.getTime())) continue; // 异常时间戳不参与月份统计
     const mk = `${md.getFullYear()}-${String(md.getMonth() + 1).padStart(2, '0')}`;
-    const bucket = monthMap.get(mk);
-    if (bucket) { bucket.count += 1; bucket.size += it.size; }
+    let bucket = monthMap.get(mk);
+    if (!bucket) {
+      bucket = {
+        key: mk,
+        label: `${md.getFullYear()}/${String(md.getMonth() + 1).padStart(2, '0')}`,
+        count: 0,
+        size: 0
+      };
+      monthMap.set(mk, bucket);
+    }
+    bucket.count += 1;
+    bucket.size += it.size;
+  }
+
+  // 补全从最早月份到当前月份的连续区间（无新增的月份补 0）
+  const monthly = [];
+  const now = new Date();
+  const keys = [...monthMap.keys()].sort();
+  let startY = now.getFullYear();
+  let startM = now.getMonth();
+  let endY = startY;
+  let endM = startM;
+  if (keys.length) {
+    const earliest = keys[0].split('-').map(Number);
+    const newest = keys[keys.length - 1].split('-').map(Number);
+    startY = earliest[0];
+    startM = earliest[1] - 1;
+    if (newest[0] > endY || (newest[0] === endY && newest[1] - 1 > endM)) {
+      endY = newest[0];
+      endM = newest[1] - 1;
+    }
+  }
+  const monthSpan = (endY - startY) * 12 + (endM - startM);
+  for (let i = 0; i <= monthSpan; i++) {
+    const d = new Date(startY, startM + i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    monthly.push(monthMap.get(key) || {
+      key,
+      label: `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`,
+      count: 0,
+      size: 0
+    });
   }
 
   // 附加编号上限与进度

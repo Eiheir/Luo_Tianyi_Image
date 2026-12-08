@@ -1,0 +1,139 @@
+import '../core/paths.dart';
+
+class RemoteImage {
+  const RemoteImage({
+    required this.rel,
+    required this.size,
+    required this.width,
+    required this.height,
+    this.hash = '',
+    this.thumb = '',
+    this.large = '',
+    this.animated = false,
+    this.repoPathOverride,
+  });
+
+  /// 图库相对路径（不含 LTYpicture/）
+  final String rel;
+  final int size;
+  final int width;
+  final int height;
+  final String hash;
+  final String thumb;
+  final String large;
+  final bool animated;
+  final String? repoPathOverride;
+
+  String get repoPath => repoPathOverride ?? repoPathOf(rel);
+  String get name => nameOf(rel);
+  String get dir => dirOf(rel);
+  String get category => categoryOf(rel);
+  String get theme => themeOf(rel);
+  String get format => extOf(rel);
+  String get dimensions => width > 0 && height > 0 ? '$width×$height' : '';
+
+  RemoteImage copyWith({
+    String? rel,
+    int? size,
+    int? width,
+    int? height,
+    String? hash,
+    String? thumb,
+    String? large,
+    bool? animated,
+    String? repoPathOverride,
+  }) {
+    return RemoteImage(
+      rel: rel ?? this.rel,
+      size: size ?? this.size,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      hash: hash ?? this.hash,
+      thumb: thumb ?? this.thumb,
+      large: large ?? this.large,
+      animated: animated ?? this.animated,
+      repoPathOverride: repoPathOverride ?? this.repoPathOverride,
+    );
+  }
+
+  String thumbUrl(String cdnBase) {
+    if (thumb.startsWith('http://') || thumb.startsWith('https://')) return thumb;
+    if (thumb.isEmpty) return originalUrl(cdnBase);
+    return '$cdnBase/$thumb';
+  }
+
+  String largeUrl(String cdnBase) {
+    if (large.startsWith('http://') || large.startsWith('https://')) return large;
+    if (large.isEmpty) return originalUrl(cdnBase);
+    return '$cdnBase/$large';
+  }
+
+  String originalUrl(String cdnBase) => '$cdnBase/${repoPathOf(rel)}';
+
+  String rawUrl(String owner, String repo, String branch) =>
+      'https://raw.githubusercontent.com/$owner/$repo/$branch/${repoPathOf(rel)}';
+
+  factory RemoteImage.fromManifest(Map<String, dynamic> json) {
+    final path = (json['path'] as String? ?? '').trim();
+    return RemoteImage(
+      rel: relOfRepoPath(path),
+      size: (json['size'] as num?)?.toInt() ?? 0,
+      width: (json['width'] as num?)?.toInt() ?? 0,
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      hash: json['hash'] as String? ?? '',
+      thumb: json['thumb'] as String? ?? '',
+      large: json['large'] as String? ?? '',
+      animated: json['animated'] == true,
+      repoPathOverride: path,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'path': repoPath,
+        'size': size,
+        'width': width,
+        'height': height,
+        'hash': hash,
+        'thumb': thumb,
+        'large': large,
+        'animated': animated,
+      };
+}
+
+class RemoteManifest {
+  const RemoteManifest({
+    required this.generatedAt,
+    required this.images,
+    this.source = 'cdn',
+  });
+
+  final DateTime generatedAt;
+  final List<RemoteImage> images;
+  final String source;
+
+  factory RemoteManifest.fromJson(Map<String, dynamic> json) {
+    final raw = json['images'];
+    final images = <RemoteImage>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map<String, dynamic>) {
+          final img = RemoteImage.fromManifest(item);
+          if (img.rel.isNotEmpty) images.add(img);
+        }
+      }
+    }
+    final genRaw = json['generatedAt'] as String?;
+    return RemoteManifest(
+      generatedAt: DateTime.tryParse(genRaw ?? '')?.toLocal() ?? DateTime.now(),
+      images: images,
+    );
+  }
+
+  RemoteManifest copyWith({List<RemoteImage>? images, DateTime? generatedAt, String? source}) {
+    return RemoteManifest(
+      generatedAt: generatedAt ?? this.generatedAt,
+      images: images ?? this.images,
+      source: source ?? this.source,
+    );
+  }
+}

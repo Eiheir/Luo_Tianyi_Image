@@ -4333,16 +4333,30 @@ function renderStats(s) {
   const formatCount = Object.keys(s.byFormat).length;
   // 磁盘剩余（statfs 不可用的平台返回 null，自动隐藏该卡）
   const diskCard = s.disk
-    ? `<div class="stat-card"><div class="stat-num">${fmtSize(s.disk.free)}</div>
-       <div class="stat-label">磁盘剩余 / 共 ${fmtSize(s.disk.total)}</div>
-       <div class="usage-track" style="margin-top:6px"><div class="usage-fill${s.disk.total - s.disk.free > 0 ? '' : ' zero'}"
-         style="width:${Math.min(100, ((s.disk.total - s.disk.free) / Math.max(1, s.disk.total)) * 100).toFixed(1)}%"></div></div></div>`
+    ? `<div class="stat-card">
+         <span class="stat-icon tone-gray">${icon('drive')}</span>
+         <div class="stat-body">
+           <div class="stat-num">${fmtSize(s.disk.free)}</div>
+           <div class="stat-label" title="磁盘剩余 / 总容量">剩余 / 共 ${fmtSize(s.disk.total)}</div>
+           <div class="usage-track"><div class="usage-fill${s.disk.total - s.disk.free > 0 ? '' : ' zero'}"
+             style="width:${Math.min(100, ((s.disk.total - s.disk.free) / Math.max(1, s.disk.total)) * 100).toFixed(1)}%"></div></div>
+         </div>
+       </div>`
     : '';
-  $('statCards').innerHTML = `
-    <div class="stat-card"><div class="stat-num">${s.total.count}</div><div class="stat-label">图片总数</div></div>
-    <div class="stat-card"><div class="stat-num">${s.total.sizeText}</div><div class="stat-label">占用空间</div></div>
-    <div class="stat-card"><div class="stat-num">${s.categoryCount}</div><div class="stat-label">分类数</div></div>
-    <div class="stat-card"><div class="stat-num">${formatCount}</div><div class="stat-label">格式数</div></div>${diskCard}`;
+  const card = (ic, tone, num, label) => `
+    <div class="stat-card">
+      <span class="stat-icon${tone ? ` ${tone}` : ''}">${icon(ic)}</span>
+      <div class="stat-body">
+        <div class="stat-num">${num}</div>
+        <div class="stat-label">${label}</div>
+      </div>
+    </div>`;
+  $('statCards').innerHTML = [
+    card('image', '', s.total.count, '图片总数'),
+    card('folder', 'tone-green', s.total.sizeText, '占用空间'),
+    card('grid', 'tone-purple', s.categoryCount, '分类数'),
+    card('convert', 'tone-orange', formatCount, '格式数')
+  ].join('') + diskCard;
 
   // —— 分类环形图（纯 SVG）——
   const cats = Object.entries(s.byCategory).sort((a, b) => b[1].count - a[1].count);
@@ -4358,9 +4372,11 @@ function renderStats(s) {
     return seg;
   }).join('');
   const legend = cats.map(([cat, v], i) => `
-    <button class="legend-item" type="button" data-cat="${escapeHtml(cat)}">
+    <button class="legend-item" type="button" data-cat="${escapeHtml(cat)}" title="${escapeHtml(CAT_NAMES[cat] || cat)}：${v.count} 张 · ${v.sizeText || fmtSize(v.size)}">
       <span class="legend-dot" style="background:${PALETTE[i % PALETTE.length]}"></span>
-      <span>${CAT_NAMES[cat] || cat}：${v.count} 张 · ${v.sizeText || fmtSize(v.size)}</span>
+      <span class="legend-name">${CAT_NAMES[cat] || cat}</span>
+      <span class="legend-val">${v.count} 张</span>
+      <span class="legend-pct">${(v.count / total * 100).toFixed(1)}%</span>
     </button>`).join('');
   $('donutWrap').innerHTML = `
     <div class="donut-svg">
@@ -4376,61 +4392,96 @@ function renderStats(s) {
     <button class="bar-row clickable" type="button" data-format="${escapeHtml(f)}">
       <span>${escapeHtml(f.toUpperCase())}</span>
       <div class="bar-track"><div class="bar-fill" style="width:${(v.count / maxN * 100).toFixed(1)}%"></div></div>
-      <span class="bar-val">${v.count} 张 · ${fmtSize(v.size)}</span>
+      <span class="bar-val"><b>${v.count}</b> 张 · ${fmtSize(v.size)}</span>
     </button>`).join('') || '<div class="empty">暂无数据</div>';
 
   // —— 分类明细 ——
-  $('catDetail').innerHTML = cats.map(([cat, v]) => `
+  $('catDetail').innerHTML = cats.map(([cat, v], i) => `
     <button class="cat-detail-row" type="button" data-cat="${escapeHtml(cat)}">
-      <span>${CAT_NAMES[cat] || cat}</span>
-      <div>
+      <span class="cat-detail-name">
+        <span class="legend-dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${CAT_NAMES[cat] || cat}
+      </span>
+      <div class="cat-detail-usage">
+        <div class="usage-head">
+          <span>编号 ${String(v.maxNumber).padStart(4, '0')} / ${v.cap}</span>
+          <span>${v.usage}%</span>
+        </div>
         <div class="usage-track"><div class="usage-fill" style="width:${Math.min(100, v.usage)}%"></div></div>
-        <div class="usage-text">编号已用至 ${String(v.maxNumber).padStart(4, '0')} / ${v.cap}（${v.usage}%）</div>
       </div>
-      <span class="muted">${v.count} 张 · ${v.sizeText || fmtSize(v.size)}</span>
+      <span class="cat-detail-val"><b>${v.count}</b> 张 · ${v.sizeText || fmtSize(v.size)}</span>
     </button>`).join('') || '<div class="empty">暂无数据</div>';
 
   // —— 最近更新 ——
-  $('recentList').innerHTML = s.latest.map((r) => `
-    <button class="recent-row" type="button" data-rel="${escapeHtml(r.rel)}">
-      <span class="name" title="${escapeHtml(r.rel)}">${escapeHtml(r.rel)}</span>
-      <span class="time">${fmtTime(r.mtime)}</span>
-    </button>`).join('') || '<div class="empty">暂无数据</div>';
+  $('recentList').innerHTML = s.latest.map((r) => {
+    const name = String(r.rel).split('/').pop();
+    return `
+      <button class="recent-row" type="button" data-rel="${escapeHtml(r.rel)}">
+        <img class="recent-thumb" loading="lazy" alt="" src="/api/thumb?p=${encodeURIComponent(r.rel)}&w=108&v=${Math.round(r.mtime || 0)}" />
+        <span class="recent-info">
+          <span class="recent-name" title="${escapeHtml(r.rel)}">${escapeHtml(name)}</span>
+          <span class="recent-meta">
+            <span class="tag cat">${escapeHtml(CAT_NAMES[r.category] || r.category || '其他')}</span>
+            <span>${fmtTime(r.mtime)}</span>
+          </span>
+        </span>
+        <span class="recent-size">${r.sizeText || fmtSize(r.size)}</span>
+      </button>`;
+  }).join('') || '<div class="empty">暂无数据</div>';
 
-  // —— 近 12 个月新增（服务端聚合，首次直接进入统计页也有数据）——
+  // —— 全部月份新增（服务端聚合，首次直接进入统计页也有数据）——
   const monthly = Array.isArray(s.monthly) && s.monthly.length ? s.monthly : [];
   if (monthly.length) {
     const maxC = Math.max(1, ...monthly.map((m) => m.count));
+    const activeMonths = monthly.filter((m) => m.count).length;
+    $('trendSummary').textContent =
+      `${monthly[0].label} – ${monthly[monthly.length - 1].label} · ${activeMonths} 个月有新增`;
     const rowHtml = (m) => `
       <div class="bar-row${m.count ? ' clickable' : ' zero-run'}"${m.count ? ` data-month="${escapeHtml(m.key)}"` : ''} title="${escapeHtml(m.key)}：${m.count} 张 · ${m.sizeText || fmtSize(m.size)}">
-        <span>${escapeHtml(m.label)}</span>
+        <span>${escapeHtml(m.label.slice(5))} 月</span>
         <div class="bar-track"><div class="bar-fill${m.count ? '' : ' zero'}" style="width:${m.count ? (m.count / maxC * 100).toFixed(1) : 0}%"></div></div>
-        <span class="bar-val">${m.count} 张 · ${m.sizeText || fmtSize(m.size)}</span>
+        <span class="bar-val"><b>${m.count}</b> 张 · ${m.sizeText || fmtSize(m.size)}</span>
       </div>`;
     // 连续无新增的月份合并成一行，避免图表被空行拉长
-    const html = [];
-    let zeroRun = [];
-    const flushZero = () => {
-      if (!zeroRun.length) return;
-      if (zeroRun.length === 1) html.push(rowHtml(zeroRun[0]));
-      else {
-        const first = zeroRun[0], last = zeroRun[zeroRun.length - 1];
-        html.push(`
-          <div class="bar-row zero-run" title="${escapeHtml(first.label)} – ${escapeHtml(last.label)}：无新增">
-            <span>${escapeHtml(first.label)}–${escapeHtml(last.label.slice(5))}</span>
-            <div class="bar-track"><div class="bar-fill zero" style="width:0%"></div></div>
-            <span class="bar-val">无新增 · ${zeroRun.length} 个月</span>
-          </div>`);
+    const runHtml = (rows, first, last) => `
+      <div class="bar-row zero-run" title="${escapeHtml(first.label)} – ${escapeHtml(last.label)}：无新增">
+        <span>${escapeHtml(first.label.slice(5))}–${escapeHtml(last.label.slice(5))}</span>
+        <div class="bar-track"><div class="bar-fill zero" style="width:0%"></div></div>
+        <span class="bar-val">无新增 · ${rows} 个月</span>
+      </div>`;
+    const groupHtml = (rows) => {
+      const out = [];
+      let zeroRun = [];
+      const flushZero = () => {
+        if (!zeroRun.length) return;
+        if (zeroRun.length === 1) out.push(rowHtml(zeroRun[0]));
+        else out.push(runHtml(zeroRun.length, zeroRun[0], zeroRun[zeroRun.length - 1]));
+        zeroRun = [];
+      };
+      for (const m of rows) {
+        if (m.count) { flushZero(); out.push(rowHtml(m)); }
+        else zeroRun.push(m);
       }
-      zeroRun = [];
+      flushZero();
+      return out.join('');
     };
+    // 按年份分组：年份作为分隔标题，附当年新增合计
+    const byYear = new Map();
     for (const m of monthly) {
-      if (m.count) { flushZero(); html.push(rowHtml(m)); }
-      else zeroRun.push(m);
+      const y = m.key.slice(0, 4);
+      if (!byYear.has(y)) byYear.set(y, []);
+      byYear.get(y).push(m);
     }
-    flushZero();
+    const html = [];
+    for (const [year, rows] of byYear) {
+      const yCount = rows.reduce((a, m) => a + m.count, 0);
+      const ySize = rows.reduce((a, m) => a + m.size, 0);
+      html.push(`
+        <div class="trend-year"><span>${escapeHtml(year)} 年</span><span class="muted">${yCount} 张 · ${fmtSize(ySize)}</span></div>`);
+      html.push(groupHtml(rows));
+    }
     $('trendBars').innerHTML = html.join('');
   } else {
+    $('trendSummary').textContent = '';
     $('trendBars').innerHTML = '<div class="empty">暂无数据</div>';
   }
 }
