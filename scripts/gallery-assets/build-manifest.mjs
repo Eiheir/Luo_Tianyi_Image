@@ -20,9 +20,10 @@
  *                                      动图源不生成，灯箱回退原 GIF 以保留动画）
  *
  * 动图处理：
- *   sharp 默认只读 GIF 第一帧，直接转 WebP 会“不动”。这里用 animated: true
- *   读取所有帧并输出动态 WebP 作为网格缩略图；灯箱的 large 对动图留空，
- *   前端会回退到原始 GIF，既保留动画也避免再生成一份大体积动态 large。
+ *   所有图都生成静态首帧 thumb（网格默认只加载它，避免大量动图同时解码）；
+ *   多帧源再用 animated: true 读取全部帧，额外生成 animThumb 动态 WebP，
+ *   仅在悬停卡片/灯箱时按需加载。灯箱的 large 对动图留空，前端回退原始
+ *   GIF，既保留动画也避免再生成一份大体积动态 large。
  *
  * 为什么变体文件名要带内容哈希：
  *   图库管理器会做“编号规整/去重后重排”，同一序号路径可能从 A 图换成 B 图。
@@ -146,9 +147,12 @@ export const buildGalleryAssets = async (options) => {
   const images = [];
   let created = 0;
   let skipped = 0;
+  let animCreated = 0;
+  let animSkipped = 0;
   let largeCreated = 0;
   let largeSkipped = 0;
   let animatedCount = 0;
+  let processed = 0;
 
   // 队列式并发：避免一次性把 559 张图全部丢给 sharp 造成内存峰值
   const queue = [...files];
@@ -176,9 +180,9 @@ export const buildGalleryAssets = async (options) => {
         const isAnimated = (meta.pages ?? 1) > 1;
         if (isAnimated) animatedCount += 1;
 
-        // 动图使用独立文件名，确保旧的静态首帧缩略图会被孤儿清理删除，
-        // 也避免 CDN 继续命中旧缓存。
-        const thumbKey = `thumbs/${extless}-${hash}${isAnimated ? '-anim' : ''}.webp`;
+        // 网格默认只加载静态首帧缩略图：几百张动图同时解码会把主线程打满，
+        // 滚动明显掉帧。动图另存一份动态 WebP，仅在悬停/灯箱时按需加载。
+        const thumbKey = `thumbs/${extless}-${hash}.webp`;
         const thumbFile = join(out, thumbKey);
 
         // 内容哈希已在文件名里：文件存在就意味着内容一致，直接跳过编码
@@ -191,13 +195,33 @@ export const buildGalleryAssets = async (options) => {
         if (needBuild) {
           // 缩略图目录层级与原图一致，写入前必须递归创建父目录
           mkdirSync(dirname(thumbFile), { recursive: true });
-          // 等比缩放到目标宽度（不放大），统一转 WebP。
-          // 动图必须传 animated: true，WebP 编码器才会写入全部帧和帧延迟。
-          await sharp(buffer, { limitInputPixels: false, animated: isAnimated })
+          // 等比缩放到目标宽度（不放大），统一转 WebP；静态首帧不传 animated
+          await sharp(buffer, { limitInputPixels: false })
             .resize({ width, withoutEnlargement: true })
             .webp({ quality, effort: 4 })
             .toFile(thumbFile);
           created++;
+        }
+
+        // 动图的动态预览：文件名带 -anim 区分静态首帧，避免缓存串用
+        let animThumbKey;
+        if (isAnimated) {
+          animThumbKey = `thumbs/${extless}-${hash}-anim.webp`;
+          const animThumbFile = join(out, animThumbKey);
+          let needAnimBuild = true;
+          if (existsSync(animThumbFile)) {
+            needAnimBuild = false;
+            animSkipped++;
+          }
+          if (needAnimBuild) {
+            mkdirSync(dirname(animThumbFile), { recursive: true });
+            // 动图必须传 animated: true，WebP 编码器才会写入全部帧和帧延迟
+            await sharp(buffer, { limitInputPixels: false, animated: true })
+              .resize({ width, withoutEnlargement: true })
+              .webp({ quality, effort: 4 })
+              .toFile(animThumbFile);
+            animCreated++;
+          }
         }
 
         // 可选：生成灯箱用的高清预览图，避免前端直接加载十几 MB 原图。
@@ -229,23 +253,55 @@ export const buildGalleryAssets = async (options) => {
           height: imgHeight,
           hash,
           thumb: thumbKey,
+          ...(animThumbKey ? { animThumb: animThumbKey } : {}),
           ...(largeKey ? { large: largeKey } : {}),
           ...(isAnimated ? { animated: true } : {}),
         });
 
-        if ((created + skipped) % 50 === 0) {
-          console.log(`   进度 ${created + skipped}/${files.length}`);
+        processed++;
+        if (processed % 50 === 0) {
+          console.log(`   进度 ${processed}/${files.length}`);
         }
       }
     })
   );
+
+  // 清单路径必须是干净的 UTF-8 文本：U+FFFD 说明文件名在某个环节被错误解码，
+  // 控制字符也不应出现在路径里。这样的路径一旦写入清单，前端会按损坏目录
+  // 生成一个“乱码分类”，因此必须在生成清单前直接中止部署。
+  const brokenPathEntries = images.filter(
+    (x) =>
+      /[\uFFFD\u0000-\u001F]/.test(x.path) ||
+      /[\uFFFD\u0000-\u001F]/.test(x.thumb || '') ||
+      /[\uFFFD\u0000-\u001F]/.test(x.animThumb || '') ||
+      /[\uFFFD\u0000-\u001F]/.test(x.large || '')
+  );
+  if (brokenPathEntries.length > 0) {
+    brokenPathEntries.slice(0, 10).forEach((x) => console.error('  -', JSON.stringify(x.path)));
+    throw new Error(`清单中有 ${brokenPathEntries.length} 个路径包含替换字符或控制字符，已中止生成`);
+  }
+
+  // 变体目录必须与原图目录一致，避免 thumb/large 指向另一张图（或旧路径）
+  const inconsistentVariants = images.filter((x) => {
+    const extless = x.path.slice(0, x.path.lastIndexOf('.'));
+    if (!x.thumb.startsWith(`thumbs/${extless}-`)) return true;
+    if (x.animThumb && !x.animThumb.startsWith(`thumbs/${extless}-`)) return true;
+    if (x.large && !x.large.startsWith(`large/${extless}-`)) return true;
+    return false;
+  });
+  if (inconsistentVariants.length > 0) {
+    inconsistentVariants.slice(0, 10).forEach((x) =>
+      console.error('  -', JSON.stringify(x.path), JSON.stringify(x.thumb))
+    );
+    throw new Error(`清单中有 ${inconsistentVariants.length} 个条目的缩略图/高清图路径与原图不匹配，已中止生成`);
+  }
 
   // 按路径排序，保证清单顺序稳定（前端签名比对依赖顺序一致）
   images.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
   // 清理孤儿缩略图：原图被删除或改名后，对应的 .webp 会滞留在 thumbs 目录里，
   // 既不会被清单引用，又会白白占用部署体积（Workers 每版本有文件数上限）
-  const orphanRemoved = removeOrphanVariants(thumbsDir, images, 'thumb');
+  const orphanRemoved = removeOrphanVariants(thumbsDir, images, ['thumb', 'animThumb']);
   const largeOrphanRemoved = largeEnabled
     ? removeOrphanVariants(largeDir, images, 'large')
     : 0;
@@ -259,9 +315,11 @@ export const buildGalleryAssets = async (options) => {
   writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest));
 
   console.log(`✔ 清单已写入：${join(out, 'manifest.json')}（${images.length} 张）`);
-  console.log(`✔ 缩略图：新建 ${created} 张，跳过（已是最新）${skipped} 张，清理孤儿 ${orphanRemoved} 张`);
+  console.log(`✔ 静态缩略图：新建 ${created} 张，跳过（已是最新）${skipped} 张，清理孤儿 ${orphanRemoved} 张`);
   if (animatedCount > 0) {
-    console.log(`✔ 动图缩略图：${animatedCount} 张（动态 WebP；灯箱回退原 GIF）`);
+    console.log(
+      `✔ 动图预览：${animatedCount} 张（新建 ${animCreated} 张，跳过 ${animSkipped} 张；悬停/灯箱按需加载）`
+    );
   }
   if (largeEnabled) {
     console.log(`✔ 高清预览图：新建 ${largeCreated} 张，跳过 ${largeSkipped} 张，清理孤儿 ${largeOrphanRemoved} 张`);
@@ -279,16 +337,17 @@ export const buildGalleryAssets = async (options) => {
  *
  * @param variantsDir - thumbs/ 或 large/ 目录
  * @param images - 已构建的清单条目
- * @param {'thumb'|'large'} field - 对应字段
+ * @param {string|string[]} fields - 需要保留的字段（如 thumb / animThumb / large）
  * @returns 删除的文件数量
  */
-const removeOrphanVariants = (variantsDir, images, field) => {
+const removeOrphanVariants = (variantsDir, images, fields) => {
   if (!existsSync(variantsDir)) return 0;
 
-  const prefix = field === 'thumb' ? 'thumbs/' : 'large/';
+  const fieldList = Array.isArray(fields) ? fields : [fields];
+  const prefix = fieldList[0] === 'large' ? 'large/' : 'thumbs/';
   const valid = new Set(
     images
-      .map(item => item[field])
+      .flatMap(item => fieldList.map(field => item[field]))
       .filter(Boolean)
       .map(value => value.slice(prefix.length))
   );

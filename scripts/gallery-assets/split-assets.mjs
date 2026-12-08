@@ -53,6 +53,8 @@ const manifest = JSON.parse(readFileSync(join(src, 'manifest.json'), 'utf-8'));
 const images = manifest.images ?? [];
 const isAnimated = (x) => x.animated === true || /\.gif$/i.test(x.path);
 const animatedCount = images.filter(isAnimated).length;
+// 动图额外占一份 -anim.webp 动态预览，thumbs 分片文件数要把它们算进去
+const animThumbCount = images.filter((x) => x.animThumb).length;
 
 const linkTree = (from, to) => {
   mkdirSync(to, { recursive: true });
@@ -106,7 +108,7 @@ const expectedLarge = images.length - animatedCount;
 
 console.log(`✔ 分片完成：${out}`);
 console.log(`  main   ${mainCount} 个文件（原图 ${images.length} + 清单/头 2）`);
-console.log(`  thumbs ${thumbsCount} 个文件（缩略图 ${images.length} + 头 1）`);
+console.log(`  thumbs ${thumbsCount} 个文件（静态缩略图 ${images.length} + 动态预览 ${animThumbCount} + 头 1）`);
 if (hasLarge) {
   console.log(`  large  ${largeCount} 个文件（静图 ${expectedLarge} + 头 1）`);
 } else {
@@ -116,7 +118,7 @@ if (hasLarge) {
 // 计数校验：防止构建/拆分漏文件，顺便盯住 20,000 上限
 const checks = [
   ['main', mainCount, images.length + 2],
-  ['thumbs', thumbsCount, images.length + 1],
+  ['thumbs', thumbsCount, images.length + animThumbCount + 1],
 ];
 if (hasLarge) checks.push(['large', largeCount, expectedLarge + 1]);
 
