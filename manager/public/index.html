@@ -19,6 +19,7 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V10a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
     <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-13.7 5.7M4 12a8 8 0 0 1 13.7-5.7"/><path d="M20 4v5h-5M4 20v-5h5"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 0 0 .8-7.9A6 6 0 0 0 6.3 9.4 4.4 4.4 0 0 0 7 18z"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></symbol>
@@ -62,19 +63,19 @@
         <span class="brand-sub" id="repoLabel"></span>
       </span>
     </div>
-    <nav class="tabs" id="tabs" aria-label="主视图">
-      <button class="tab active" data-view="upload" type="button">上传</button>
-      <button class="tab" data-view="library" type="button">图片库</button>
-      <button class="tab" data-view="stats" type="button">统计</button>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="主视图">
+      <button class="tab active" id="tab-upload" data-view="upload" type="button" role="tab" aria-selected="true" aria-controls="view-upload" tabindex="0">上传</button>
+      <button class="tab" id="tab-library" data-view="library" type="button" role="tab" aria-selected="false" aria-controls="view-library" tabindex="-1">图片库</button>
+      <button class="tab" id="tab-stats" data-view="stats" type="button" role="tab" aria-selected="false" aria-controls="view-stats" tabindex="-1">统计</button>
     </nav>
     <div class="topbar-right">
-      <button class="icon-btn" id="btnSpeed" type="button" title="镜像测速：测试各线路延迟并自动选择最快">
+      <button class="icon-btn" id="btnSpeed" type="button" title="镜像测速：测试各线路延迟并自动选择最快" aria-label="镜像测速">
         <svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg>
       </button>
-      <button class="icon-btn" id="btnHistory" type="button" title="操作历史">
+      <button class="icon-btn" id="btnHistory" type="button" title="操作历史" aria-label="操作历史">
         <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
       </button>
-      <button class="icon-btn" id="btnTheme" type="button" title="切换深色 / 浅色">
+      <button class="icon-btn" id="btnTheme" type="button" title="切换深色 / 浅色" aria-label="切换深色或浅色主题">
         <svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg>
       </button>
       <label class="link-switch" title="复制/导出链接时使用的访问地址">
@@ -90,15 +91,15 @@
       <button class="btn ghost" id="btnSettings" type="button" title="质量 / 查重 / 上传上限等设置">
         <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span>
       </button>
-      <button class="btn ghost" id="btnGitStatus" type="button" title="点击刷新同步状态">
-        <svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg>
+      <button class="btn ghost" id="btnGitStatus" type="button" title="点击刷新同步状态" aria-label="刷新 Git 同步状态">
+        <svg class="icon" aria-hidden="true"><use href="#i-cloud"></use></svg>
         <span>同步状态</span> <span class="badge" id="gitCount">…</span>
       </button>
-      <button class="btn ghost" id="btnGitPush" type="button" title="只推送本地已提交但未推送的提交" disabled>
+      <button class="btn ghost" id="btnGitPush" type="button" title="只推送本地已提交但未推送的提交" aria-label="推送本地提交到 GitHub" disabled>
         <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
         <span id="gitPushLabel">推送</span> <span class="badge" id="gitAhead" hidden>0</span>
       </button>
-      <button class="btn primary" id="btnGitSync" type="button">
+      <button class="btn primary" id="btnGitSync" type="button" aria-label="拉取并同步图库到 GitHub">
         <svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span id="gitSyncLabel">同步到 GitHub</span>
       </button>
     </div>
@@ -106,7 +107,7 @@
 
   <main class="main">
     <!-- ============ 视图一：上传 ============ -->
-    <section class="view active" id="view-upload" aria-label="上传">
+    <section class="view active" id="view-upload" role="tabpanel" aria-labelledby="tab-upload" aria-label="上传">
       <div class="upload-layout">
         <div class="col">
           <div class="card dropzone" id="dropzone" tabindex="0" role="button" aria-label="点击选择图片或拖拽文件到此处">
@@ -173,8 +174,17 @@
         </div>
 
         <div class="col wide">
-          <div class="card queue">
-            <h3 class="card-title">上传队列 <span class="muted" id="queueSummary"></span></h3>
+          <div class="card queue is-empty" id="queueCard">
+            <h3 class="card-title">上传队列 <span class="muted" id="queueSummary"></span>
+              <span class="flex-sp"></span>
+              <select id="queueFilter" class="mini-select" aria-label="筛选上传队列" hidden>
+                <option value="all">全部</option>
+                <option value="pending">待上传</option>
+                <option value="ok">成功</option>
+                <option value="duplicate">重复</option>
+                <option value="failed">失败</option>
+              </select>
+            </h3>
             <div class="queue-progress" id="queueProgress" hidden>
               <div class="progress-track"><div class="progress-fill" id="uploadProgressFill"></div></div>
               <div class="progress-meta">
@@ -182,11 +192,16 @@
                 <span id="uploadProgressStats"></span>
               </div>
             </div>
-            <div class="queue-empty" id="queueEmpty">队列为空——选择、拖入或粘贴图片后开始</div>
+            <div class="queue-empty" id="queueEmpty">
+              <div class="queue-empty-icon"><svg class="icon lg" aria-hidden="true"><use href="#i-upload"></use></svg></div>
+              <div class="queue-empty-title">队列为空</div>
+              <div class="queue-empty-sub">选择、拖入或粘贴（Ctrl+V）图片后开始</div>
+            </div>
             <div class="queue-list" id="queueList"></div>
             <div class="queue-actions" id="queueActions" hidden>
               <button class="btn primary" id="btnUpload" type="button">开始上传</button>
               <button class="btn ghost" id="btnStop" type="button" hidden>停止</button>
+              <button class="btn ghost" id="btnClearDone" type="button" hidden>清除已完成</button>
               <button class="btn ghost" id="btnClearQueue" type="button">清空队列</button>
               <button class="btn ghost" id="btnRetryFailed" type="button" hidden>重试失败项</button>
               <button class="btn ghost" id="btnCopyBatch" type="button" hidden>复制本批链接</button>
@@ -202,27 +217,31 @@
     </section>
 
     <!-- ============ 视图二：图片库 ============ -->
-    <section class="view" id="view-library" aria-label="图片库">
+    <section class="view" id="view-library" role="tabpanel" aria-labelledby="tab-library" aria-label="图片库">
       <div class="lib-layout">
         <aside class="card lib-side">
           <div class="lib-side-head">
             <span class="lib-side-title">目录</span>
-            <button class="icon-btn" id="btnTreeToggle" type="button" title="全部展开 / 收起">
+            <button class="icon-btn" id="btnTreeToggle" type="button" title="全部展开 / 收起" aria-label="全部展开或收起目录">
               <svg class="icon sm" aria-hidden="true"><use href="#i-expand"></use></svg>
             </button>
           </div>
+          <label class="tree-search">
+            <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="treeSearch" placeholder="搜索目录 / 主题…" aria-label="搜索目录或表情包主题" />
+          </label>
           <div class="dir-tree" id="dirTree"></div>
         </aside>
 
         <div class="lib-main">
           <div class="card toolbar">
             <div class="toolbar-row">
-              <button class="icon-btn drawer-toggle" id="btnTreeDrawer" type="button" title="打开目录">
+              <button class="icon-btn drawer-toggle" id="btnTreeDrawer" type="button" title="打开目录" aria-label="打开目录">
                 <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
               </button>
               <div class="chips" id="catChips"></div>
               <span class="flex-sp"></span>
-              <button class="btn small ghost" id="btnSelectAllTop" type="button" title="全选当前筛选结果">全选</button>
+              <button class="btn small ghost" id="btnSelectAllTop" type="button" title="全选当前筛选结果">全选筛选</button>
               <button class="btn small ghost" id="btnGroup" type="button" aria-pressed="false" title="按目录/主题分组显示">
                 <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>分组</span>
               </button>
@@ -273,19 +292,23 @@
               <button class="btn small ghost" id="btnClearFilters" type="button" hidden>
                 <svg class="icon sm" aria-hidden="true"><use href="#i-close"></use></svg><span>清除筛选</span>
               </button>
-              <span class="muted" id="libCount"></span>
+              <span class="muted" id="libCount" aria-live="polite" aria-atomic="true"></span>
               <span class="flex-sp"></span>
             </div>
           </div>
 
           <div class="lib-hint muted" id="libHint">点击图片预览；⋯ 可旋转、交换顺序或移动分类；勾选左上角复选框可多选，Shift 连续选择，Ctrl+A 全选，拖到目录树可移动分类，按 <kbd>?</kbd> 查看全部快捷键</div>
-          <div class="lib-grid" id="libGrid" aria-live="polite"></div>
+          <div class="lib-grid" id="libGrid" role="listbox" aria-multiselectable="true" aria-label="图片列表"></div>
           <div class="grid-more" id="libMore" hidden>
             <button class="btn ghost" id="btnLoadMore" type="button">加载更多</button>
           </div>
           <div class="empty" id="libEmpty" hidden>
             <div>没有符合条件的图片</div>
             <button class="btn small ghost" id="btnEmptyClear" type="button">清除筛选</button>
+          </div>
+          <div class="empty" id="libError" hidden>
+            <div id="libErrorText">图片库加载失败</div>
+            <button class="btn small" id="btnLibRetry" type="button">重试</button>
           </div>
         </div>
       </div>
@@ -329,7 +352,7 @@
     </section>
 
     <!-- ============ 视图三：统计 ============ -->
-    <section class="view" id="view-stats" aria-label="统计">
+    <section class="view" id="view-stats" role="tabpanel" aria-labelledby="tab-stats" aria-label="统计">
       <div class="stat-cards" id="statCards"></div>
       <div class="stat-layout">
         <div class="card">
@@ -393,7 +416,47 @@
           <svg class="icon"><use href="#i-close"></use></svg>
         </button>
       </div>
+      <div class="trash-tools" id="trashTools" hidden>
+        <label class="opt-check inline"><input type="checkbox" id="trashSelAll" /><span>全选可见</span></label>
+        <label class="search-wrap">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
+          <input type="search" id="trashFilter" class="search" style="width:180px" placeholder="筛选文件名 / 批次…" aria-label="筛选回收站内容" />
+        </label>
+        <span class="muted" id="trashSelCount">未选择</span>
+        <span class="flex-sp"></span>
+        <button class="btn small" id="btnTrashRestoreSel" type="button" disabled>恢复所选</button>
+        <button class="btn small danger" id="btnTrashPurgeSel" type="button" disabled>彻底删除所选</button>
+      </div>
       <div class="modal-body" id="trashBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：Git 同步预览 ============ -->
+  <div class="modal" id="gitPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="gitTitle">
+      <div class="modal-head">
+        <h3 id="gitTitle">同步到 GitHub</h3>
+        <span class="muted" id="gitSummary"></span>
+        <button class="icon-btn" data-close="gitPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="callout" id="gitAheadInfo" hidden></div>
+        <div class="git-changes" id="gitChanges"></div>
+        <label class="opt" style="margin-top:14px">
+          <span class="opt-label">提交说明（可选，最多 120 字）</span>
+          <input type="text" id="gitMessage" maxlength="120" placeholder="例如：新增 10 月壁纸 / 清理重复图" />
+        </label>
+        <div class="callout warn">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-warning"></use></svg>
+          <span>只会提交 <code>LTYpicture/</code> 内的变更；同步前会先拉取远端。图片文件本身不会被修改。</span>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close="gitPanel" type="button">取消</button>
+        <button class="btn primary" id="btnGitConfirm" type="button">开始同步</button>
+      </div>
     </div>
   </div>
 
@@ -738,6 +801,27 @@
         </button>
       </div>
       <div class="modal-body">
+        <div class="hist-tools">
+          <select id="histTypeSel" class="mini-select" aria-label="按操作类型筛选">
+            <option value="all">全部类型</option>
+            <option value="upload">上传</option>
+            <option value="trash">回收站</option>
+            <option value="restore">恢复</option>
+            <option value="purge">彻底删除</option>
+            <option value="move">移动</option>
+            <option value="convert">转换</option>
+            <option value="rotate">旋转</option>
+            <option value="renumber">规整</option>
+            <option value="reorder">排序</option>
+            <option value="rename-theme">改名</option>
+            <option value="sync">同步</option>
+          </select>
+          <label class="search-wrap">
+            <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="histSearch" class="search" style="width:190px" placeholder="搜索操作内容…" aria-label="搜索操作历史" />
+          </label>
+          <span class="muted" id="histCount"></span>
+        </div>
         <div id="historyBody" class="hist-list"></div>
         <div class="grid-more" id="historyMoreWrap" hidden>
           <button class="btn ghost" id="btnHistoryMore" type="button">加载更多</button>
@@ -760,19 +844,26 @@
           <div class="kbd-title">图片库</div>
           <div class="kbd-row"><span><kbd>Ctrl</kbd>+<kbd>A</kbd></span><span>全选当前筛选结果</span></div>
           <div class="kbd-row"><span><kbd>Shift</kbd>+点击</span><span>连续选择</span></div>
+          <div class="kbd-row"><span><kbd>方向键</kbd> <kbd>Home</kbd> <kbd>End</kbd></span><span>在卡片间移动焦点</span></div>
+          <div class="kbd-row"><span><kbd>空格</kbd> / <kbd>回车</kbd></span><span>选择 / 预览当前卡片</span></div>
+          <div class="kbd-row"><span><kbd>Delete</kbd></span><span>移入回收站</span></div>
+          <div class="kbd-row"><span><kbd>右键菜单键</kbd></span><span>打开单图操作菜单</span></div>
           <div class="kbd-row"><span><kbd>Esc</kbd></span><span>取消选择 / 关闭弹窗</span></div>
           <div class="kbd-row"><span><kbd>拖拽到目录树</kbd></span><span>移动分类</span></div>
         </div>
         <div class="kbd-group">
           <div class="kbd-title">灯箱</div>
           <div class="kbd-row"><span><kbd>←</kbd> <kbd>→</kbd></span><span>上一张 / 下一张</span></div>
-          <div class="kbd-row"><span><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></span><span>放大 / 缩小 / 原始大小</span></div>
+          <div class="kbd-row"><span><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></span><span>放大 / 缩小 / 适应窗口</span></div>
+          <div class="kbd-row"><span><kbd>1</kbd> / 双击图片</span><span>切换原图 1:1 与适应窗口</span></div>
           <div class="kbd-row"><span><kbd>I</kbd></span><span>图片信息面板</span></div>
           <div class="kbd-row"><span><kbd>Esc</kbd></span><span>关闭灯箱</span></div>
         </div>
         <div class="kbd-group">
           <div class="kbd-title">全局</div>
           <div class="kbd-row"><span><kbd>?</kbd></span><span>打开本帮助</span></div>
+          <div class="kbd-row"><span><kbd>/</kbd></span><span>聚焦图片库搜索框</span></div>
+          <div class="kbd-row"><span><kbd>←</kbd> <kbd>→</kbd></span><span>在主视图标签间切换</span></div>
           <div class="kbd-row"><span>拖拽图片到窗口任意处</span><span>加入上传队列</span></div>
           <div class="kbd-row"><span><kbd>Ctrl</kbd>+<kbd>V</kbd></span><span>粘贴剪贴板图片上传</span></div>
         </div>
@@ -791,6 +882,13 @@
     <button type="button" role="menuitem" data-act="trash" class="danger">移入回收站</button>
   </div>
 
+  <!-- 目录树右键菜单（桌面） -->
+  <div class="ctx-menu" id="treeMenu" hidden role="menu">
+    <button type="button" role="menuitem" data-tact="open">打开目录</button>
+    <button type="button" role="menuitem" data-tact="copyPath">复制目录路径</button>
+    <button type="button" role="menuitem" data-tact="renumber">一键规整此目录</button>
+  </div>
+
   <!-- 移动端目录抽屉遮罩 -->
   <div class="drawer-mask" id="drawerMask" hidden></div>
 
@@ -799,24 +897,28 @@
     <div class="lb-toolbar">
       <span class="lb-counter" id="lbMeta"></span>
       <span class="flex-sp"></span>
-      <button class="lb-btn" id="lbRotateLeft" type="button" title="逆时针旋转 90°"><svg class="icon"><use href="#i-rotate-left"></use></svg></button>
-      <button class="lb-btn" id="lbRotateRight" type="button" title="顺时针旋转 90°"><svg class="icon"><use href="#i-rotate-right"></use></svg></button>
-      <button class="lb-btn" id="lbZoomOut" type="button" title="缩小（-）"><svg class="icon"><use href="#i-zoom-out"></use></svg></button>
-      <button class="lb-btn" id="lbZoomReset" type="button" title="恢复原始大小（0）">100%</button>
-      <button class="lb-btn" id="lbZoomIn" type="button" title="放大（+）"><svg class="icon"><use href="#i-zoom-in"></use></svg></button>
-      <button class="lb-btn" id="lbDownload" type="button" title="下载原图"><svg class="icon"><use href="#i-download"></use></svg></button>
-      <button class="lb-btn" id="lbOpen" type="button" title="在新标签打开原图"><svg class="icon"><use href="#i-external"></use></svg></button>
-      <button class="lb-btn" id="lbInfoBtn" type="button" title="图片信息（I）"><svg class="icon"><use href="#i-info"></use></svg></button>
-      <button class="lb-btn" id="lbClose" type="button" title="关闭（Esc）"><svg class="icon"><use href="#i-close"></use></svg></button>
+      <button class="lb-btn" id="lbRotateLeft" type="button" title="逆时针旋转 90°" aria-label="逆时针旋转 90 度"><svg class="icon"><use href="#i-rotate-left"></use></svg></button>
+      <button class="lb-btn" id="lbRotateRight" type="button" title="顺时针旋转 90°" aria-label="顺时针旋转 90 度"><svg class="icon"><use href="#i-rotate-right"></use></svg></button>
+      <button class="lb-btn" id="lbZoomOut" type="button" title="缩小（-）" aria-label="缩小"><svg class="icon"><use href="#i-zoom-out"></use></svg></button>
+      <button class="lb-btn" id="lbZoomReset" type="button" title="适应窗口（0）；双击图片或按 1 查看原图 1:1" aria-label="适应窗口">适应</button>
+      <button class="lb-btn" id="lbZoomIn" type="button" title="放大（+）" aria-label="放大"><svg class="icon"><use href="#i-zoom-in"></use></svg></button>
+      <button class="lb-btn" id="lbDownload" type="button" title="下载原图" aria-label="下载原图"><svg class="icon"><use href="#i-download"></use></svg></button>
+      <button class="lb-btn" id="lbOpen" type="button" title="在新标签打开原图" aria-label="在新标签打开原图"><svg class="icon"><use href="#i-external"></use></svg></button>
+      <button class="lb-btn" id="lbInfoBtn" type="button" title="图片信息（I）" aria-label="图片信息"><svg class="icon"><use href="#i-info"></use></svg></button>
+      <button class="lb-btn" id="lbClose" type="button" title="关闭（Esc）" aria-label="关闭预览"><svg class="icon"><use href="#i-close"></use></svg></button>
     </div>
-    <button class="lb-nav lb-prev" id="lbPrev" type="button" title="上一张（←）">‹</button>
+    <button class="lb-nav lb-prev" id="lbPrev" type="button" title="上一张（←）" aria-label="上一张">‹</button>
     <div class="lb-stage" id="lbStage">
       <img id="lbImg" alt="" draggable="false" />
     </div>
-    <button class="lb-nav lb-next" id="lbNext" type="button" title="下一张（→）">›</button>
+    <button class="lb-nav lb-next" id="lbNext" type="button" title="下一张（→）" aria-label="下一张">›</button>
     <div class="lb-cap">
       <span class="lb-title" id="lbTitle"></span>
       <span class="lb-path muted" id="lbPath"></span>
+      <label class="lb-jump" title="跳转到指定序号">第
+        <input id="lbJump" type="number" min="1" value="1" aria-label="跳转到第几张" />
+        / <span id="lbTotal">0</span> 张
+      </label>
       <span class="flex-sp"></span>
       <button class="btn small" id="lbCopy" type="button">
         <svg class="icon sm" aria-hidden="true"><use href="#i-copy"></use></svg><span>复制链接</span>

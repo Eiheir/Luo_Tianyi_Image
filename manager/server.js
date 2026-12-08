@@ -679,7 +679,10 @@ app.post('/api/trash', wrap(async (req, res) => {
   }
   await dedup.saveIndex(cfg, index);
   const movedOk = result.moved.filter((m) => !m.error).length;
-  await history.record(cfg, 'trash', `移入回收站 ${movedOk} 张`, { moved: movedOk, failed: result.moved.length - movedOk });
+  const singleRel = movedOk === 1 && result.moved.length === 1 && !result.moved[0].error ? result.moved[0].rel : undefined;
+  await history.record(cfg, 'trash', `移入回收站 ${movedOk} 张`, {
+    moved: movedOk, failed: result.moved.length - movedOk, rel: singleRel
+  });
   ok(res, result);
 }));
 
@@ -853,7 +856,7 @@ app.post('/api/trash/restore', wrap(async (req, res) => {
   // 恢复后重新入索引
   const scan = await dedup.scanLibrary(cfg, { deep: false });
   index.items = scan.items;
-  await history.record(cfg, 'restore', `从回收站恢复 ${rel}${renamed ? '（编号冲突已改号）' : ''}`);
+  await history.record(cfg, 'restore', `从回收站恢复 ${rel}${renamed ? '（编号冲突已改号）' : ''}`, { rel });
   ok(res, { restored: rel, renamed });
 }));
 
@@ -1009,7 +1012,7 @@ app.get('/api/git/status', wrap(async (req, res) => {
 
 app.post('/api/git/sync', wrap(async (req, res) => {
   if (cfg.git.enabled === false) return fail(res, 403, '同步功能已在配置中关闭');
-  const result = await gitops.sync(cfg);
+  const result = await gitops.sync(cfg, { message: req.body && req.body.message });
   await history.record(cfg, 'sync', `Git 同步${result.ok ? '成功' : '失败'}${result.detail ? '：' + String(result.detail).slice(0, 120) : ''}`);
   ok(res, result);
 }));

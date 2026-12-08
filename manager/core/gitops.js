@@ -49,7 +49,7 @@ function safeBranch(name) {
 async function status(cfg) {
   const root = cfg._paths.repoRoot;
   const { err, stdout, stderr } = await run(root,
-    ['status', '--porcelain', '--', cfg.imageRoot], 15000);
+    ['status', '--porcelain', '-uall', '--', cfg.imageRoot], 15000);
   if (err) {
     return {
       ok: false, error: stderr || err.message, count: 0, entries: [],
@@ -233,10 +233,11 @@ async function pushOnly(cfg) {
  * 执行完整同步：pull（快进+自动暂存）→ add（限定图库）→ commit → push → CDN 缓存刷新
  * @returns {{ok:boolean, message:string, steps:Array<{step:string, ok:boolean, detail:string}>}}
  */
-async function sync(cfg) {
+async function sync(cfg, opts = {}) {
   const timeout = Number(cfg.git.timeoutMs) || 120000;
   const steps = [];
   const stamp = new Date().toLocaleString('zh-CN', { hour12: false });
+  const customMessage = String(opts.message || '').replace(/\s+/g, ' ').trim().slice(0, 120);
 
   // 第 0 步：拉取远端更新。多机使用时本地可能落后 origin（仓库历史里已有多次手动
   // 合并记录）；先 rebase 本地未推送提交、自动暂存/恢复工作区，push 才不会被拒。
@@ -273,8 +274,11 @@ async function sync(cfg) {
   if (add.err) return { ok: false, message: '暂存失败，已中止（图片文件不受影响）', steps };
 
   // 第 3 步：提交
+  const commitMessage = customMessage
+    ? `图床管理器同步：${customMessage}（${st.count} 项变更，${stamp}）`
+    : `图床管理器同步：${st.count} 项变更（${stamp}）`;
   const commit = await run(cfg._paths.repoRoot,
-    ['commit', '-m', `图床管理器同步：${st.count} 项变更（${stamp}）`], timeout);
+    ['commit', '-m', commitMessage], timeout);
   const commitOk = !commit.err || /nothing to commit/.test(commit.stdout + commit.stderr);
   steps.push({ step: '提交', ok: commitOk, detail: commitOk ? '完成' : (commit.stderr || commit.err.message) });
   if (!commitOk) return { ok: false, message: '提交失败，已中止（图片文件不受影响）', steps };
