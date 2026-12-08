@@ -58,7 +58,7 @@ flutter build apk --release --target-platform android-arm64
 
 ## 版本
 
-`pubspec.yaml` 的 `version: 1.0.0+10000`，versionCode = `MAJOR*10000 + MINOR*100 + PATCH`。
+`pubspec.yaml` 的 `version: 1.0.1+10001`，versionCode = `MAJOR*10000 + MINOR*100 + PATCH`。
 
 ## 与桌面版的差异 / 后续
 
