@@ -7,6 +7,39 @@ import 'data/manifest.dart';
 
 final tabIndexProvider = StateProvider<int>((ref) => 0);
 
+class LibraryFilter {
+  const LibraryFilter({this.category = 'all', this.theme = '', this.format = ''});
+  final String category;
+  final String theme;
+  final String format;
+
+  bool get isActive => category != 'all' || theme.isNotEmpty || format.isNotEmpty;
+
+  LibraryFilter copyWith({String? category, String? theme, String? format}) => LibraryFilter(
+        category: category ?? this.category,
+        theme: theme ?? this.theme,
+        format: format ?? this.format,
+      );
+}
+
+final libraryFilterProvider =
+    StateProvider<LibraryFilter>((ref) => const LibraryFilter());
+
+class UploadTask {
+  const UploadTask({
+    required this.done,
+    required this.total,
+    required this.label,
+    this.busy = true,
+  });
+  final int done;
+  final int total;
+  final String label;
+  final bool busy;
+}
+
+final uploadTaskProvider = StateProvider<UploadTask?>((ref) => null);
+
 final cdnApiProvider = Provider((ref) => CdnApi());
 
 final githubApiProvider = Provider((ref) {

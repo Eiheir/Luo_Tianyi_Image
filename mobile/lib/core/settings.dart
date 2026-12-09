@@ -4,6 +4,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+const kAppVersion = '1.0.7';
+
+// 特供构建：通过 --dart-define 注入默认配置；普通构建不启用。
+const bool kSeedConfig = bool.fromEnvironment('LTY_SEED_CONFIG');
+const String kSeedOwner = String.fromEnvironment('LTY_SEED_OWNER');
+const String kSeedRepo = String.fromEnvironment('LTY_SEED_REPO');
+const String kSeedBranch = String.fromEnvironment('LTY_SEED_BRANCH');
+const String kSeedCdnBase = String.fromEnvironment('LTY_SEED_CDN');
+const String kSeedManifestUrl = String.fromEnvironment('LTY_SEED_MANIFEST');
+const String kSeedImageRoot = String.fromEnvironment('LTY_SEED_IMAGE_ROOT');
+
 class AppSettings {
   const AppSettings({
     this.owner = '',
@@ -13,6 +24,7 @@ class AppSettings {
     this.manifestUrl = '',
     this.imageRoot = '',
     this.token = '',
+    this.themeMode = 'system',
   });
 
   final String owner;
@@ -22,6 +34,7 @@ class AppSettings {
   final String manifestUrl;
   final String imageRoot;
   final String token;
+  final String themeMode; // system / light / dark
 
   bool get hasToken => token.trim().isNotEmpty;
   String get repoFullName => '$owner/$repo';
@@ -46,6 +59,7 @@ class AppSettings {
     String? manifestUrl,
     String? imageRoot,
     String? token,
+    String? themeMode,
   }) {
     return AppSettings(
       owner: owner ?? this.owner,
@@ -55,6 +69,7 @@ class AppSettings {
       manifestUrl: manifestUrl ?? this.manifestUrl,
       imageRoot: imageRoot ?? this.imageRoot,
       token: token ?? this.token,
+      themeMode: themeMode ?? this.themeMode,
     );
   }
 
@@ -65,6 +80,7 @@ class AppSettings {
         'cdnBase': cdnBase,
         'manifestUrl': manifestUrl,
         'imageRoot': imageRoot,
+        'themeMode': themeMode,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
@@ -74,6 +90,11 @@ class AppSettings {
         cdnBase: (json['cdnBase'] as String? ?? '').trim(),
         manifestUrl: (json['manifestUrl'] as String? ?? '').trim(),
         imageRoot: (json['imageRoot'] as String? ?? '').trim(),
+        themeMode: switch (json['themeMode'] as String?) {
+          'light' => 'light',
+          'dark' => 'dark',
+          _ => 'system',
+        },
       );
 }
 
@@ -88,19 +109,34 @@ class SettingsRepository {
 
   Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
-    // 旧版本内置过仓库/CDN 与 Token；升级时一次性清掉，避免继续携带旧图床信息。
-    if (prefs.containsKey(_legacyPrefsKey)) {
-      await prefs.remove(_legacyPrefsKey);
-      try {
-        await _secure.delete(key: _tokenKey);
-      } catch (_) {}
-    }
     AppSettings s = const AppSettings();
     final raw = prefs.getString(_prefsKey);
     if (raw != null && raw.isNotEmpty) {
       try {
         s = AppSettings.fromJson(jsonDecode(raw) as Map<String, dynamic>);
       } catch (_) {}
+    } else {
+      // 1.0.1 及更早版本把配置存在 v1；升级时迁移而不是删除。
+      final legacy = prefs.getString(_legacyPrefsKey);
+      if (legacy != null && legacy.isNotEmpty) {
+        try {
+          s = AppSettings.fromJson(jsonDecode(legacy) as Map<String, dynamic>);
+          await prefs.setString(_prefsKey, jsonEncode(s.toJson()));
+          await prefs.remove(_legacyPrefsKey);
+        } catch (_) {}
+      }
+    }
+    if (kSeedConfig && !s.isConfigured) {
+      s = AppSettings(
+        owner: kSeedOwner,
+        repo: kSeedRepo,
+        branch: kSeedBranch,
+        cdnBase: kSeedCdnBase,
+        manifestUrl: kSeedManifestUrl,
+        imageRoot: kSeedImageRoot,
+      );
+      await prefs.setString(_prefsKey, jsonEncode(s.toJson()));
+      await prefs.remove(_legacyPrefsKey);
     }
     String token = '';
     try {
@@ -112,6 +148,7 @@ class SettingsRepository {
   Future<void> save(AppSettings settings) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefsKey, jsonEncode(settings.toJson()));
+    await prefs.remove(_legacyPrefsKey);
     try {
       if (settings.token.trim().isEmpty) {
         await _secure.delete(key: _tokenKey);

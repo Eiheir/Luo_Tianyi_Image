@@ -51,18 +51,22 @@ String repoPathOf(String rel, {required String imageRoot}) {
 }
 
 String categoryOf(String rel) {
-  final dir = dirOf(rel);
-  if (dir == '$kWallpaperDir/heng') return 'heng';
-  if (dir == '$kWallpaperDir/shu') return 'shu';
-  if (dir == '$kWallpaperDir/avatar') return 'avatar';
-  if (dir == kTemporaryDir) return 'temporary';
-  if (dir == kEmoticonDir || dir.startsWith('$kEmoticonDir/')) return 'emoticon';
+  final dir = dirOf(rel).toLowerCase();
+  if (dir.isEmpty) return 'other';
+  final parts = dir.split('/');
+  final leaf = parts.last;
+  if (leaf == 'heng' || leaf == '横图') return 'heng';
+  if (leaf == 'shu' || leaf == '竖图') return 'shu';
+  if (leaf == 'avatar' || leaf == 'square' || leaf == '方形' || leaf == '头像') return 'avatar';
+  if (leaf == 'temporary' || leaf == 'temp' || leaf == '临时') return 'temporary';
+  if (parts.contains(kEmoticonDir) || parts.contains('表情包')) return 'emoticon';
   return 'other';
 }
 
 String themeOf(String rel) {
   final parts = rel.split('/');
-  if (parts.length >= 3 && parts.first == kEmoticonDir) return parts[1];
+  final index = parts.indexWhere((p) => p == kEmoticonDir || p == '表情包');
+  if (index >= 0 && parts.length >= index + 3) return parts[index + 1];
   return '';
 }
 

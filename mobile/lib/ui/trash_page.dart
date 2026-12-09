@@ -17,9 +17,31 @@ class TrashPage extends ConsumerStatefulWidget {
 
 class _TrashPageState extends ConsumerState<TrashPage> {
   List<TrashEntry> _entries = [];
+  final Set<String> _selected = {};
   bool _loading = true;
   bool _busy = false;
   String? _error;
+
+  List<TrashEntry> get _selectedEntries =>
+      _entries.where((e) => _selected.contains(e.trashPath)).toList();
+
+  void _toggle(TrashEntry entry) {
+    setState(() {
+      if (!_selected.add(entry.trashPath)) _selected.remove(entry.trashPath);
+    });
+  }
+
+  void _selectAll() {
+    setState(() {
+      _selected
+        ..clear()
+        ..addAll(_entries.map((e) => e.trashPath));
+    });
+  }
+
+  void _clearSelected() {
+    setState(_selected.clear);
+  }
 
   @override
   void initState() {
@@ -45,6 +67,7 @@ class _TrashPageState extends ConsumerState<TrashPage> {
       if (!mounted) return;
       setState(() {
         _entries = rows;
+        _selected.clear();
         _loading = false;
       });
     } catch (e) {
@@ -99,6 +122,7 @@ class _TrashPageState extends ConsumerState<TrashPage> {
       setState(() {
         final keys = entries.map((e) => e.trashPath).toSet();
         _entries = _entries.where((e) => !keys.contains(e.trashPath)).toList();
+        _selected.removeWhere(keys.contains);
         _busy = false;
       });
       _toast('已恢复 ${entries.length} 张');
@@ -126,6 +150,7 @@ class _TrashPageState extends ConsumerState<TrashPage> {
       setState(() {
         final keys = entries.map((e) => e.trashPath).toSet();
         _entries = _entries.where((e) => !keys.contains(e.trashPath)).toList();
+        _selected.removeWhere(keys.contains);
         _busy = false;
       });
       _toast('已彻底删除 ${entries.length} 项');
@@ -211,11 +236,52 @@ class _TrashPageState extends ConsumerState<TrashPage> {
                                 entries: entry.value,
                                 settings: settings,
                                 busy: _busy,
+                                selected: _selected,
+                                onToggle: _toggle,
                                 onRestore: (items) => _restore(items),
                                 onPurge: (items) => _purge(items),
                               ),
                           ],
                         ),
+      bottomNavigationBar: _selected.isEmpty
+          ? null
+          : SafeArea(
+              child: Material(
+                elevation: 8,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  child: Row(
+                    children: [
+                      Text('已选 ${_selected.length}',
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: _selected.length == _entries.length ? '取消全选' : '全选',
+                        onPressed: _busy
+                            ? null
+                            : (_selected.length == _entries.length
+                                ? _clearSelected
+                                : _selectAll),
+                        icon: Icon(_selected.length == _entries.length
+                            ? Icons.deselect_rounded
+                            : Icons.select_all_rounded),
+                      ),
+                      TextButton.icon(
+                        onPressed: _busy ? null : () => _restore(_selectedEntries),
+                        icon: const Icon(Icons.restore_rounded, size: 18),
+                        label: const Text('恢复'),
+                      ),
+                      IconButton(
+                        tooltip: '彻底删除所选',
+                        onPressed: _busy ? null : () => _purge(_selectedEntries),
+                        icon: const Icon(Icons.delete_forever_rounded,
+                            color: Colors.redAccent),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
     );
   }
 }
@@ -227,6 +293,8 @@ class _BatchCard extends StatelessWidget {
     required this.entries,
     required this.settings,
     required this.busy,
+    required this.selected,
+    required this.onToggle,
     required this.onRestore,
     required this.onPurge,
   });
@@ -236,6 +304,8 @@ class _BatchCard extends StatelessWidget {
   final List<TrashEntry> entries;
   final AppSettings settings;
   final bool busy;
+  final Set<String> selected;
+  final ValueChanged<TrashEntry> onToggle;
   final void Function(List<TrashEntry>) onRestore;
   final void Function(List<TrashEntry>) onPurge;
 
@@ -270,6 +340,10 @@ class _BatchCard extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(vertical: 5),
                 child: Row(
                   children: [
+                    Checkbox(
+                      value: selected.contains(e.trashPath),
+                      onChanged: busy ? null : (_) => onToggle(e),
+                    ),
                     ClipRRect(
                       borderRadius: BorderRadius.circular(6),
                       child: CachedNetworkImage(

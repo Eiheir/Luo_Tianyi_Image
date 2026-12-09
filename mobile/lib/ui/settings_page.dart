@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -6,9 +7,11 @@ import '../core/format.dart';
 import '../core/settings.dart';
 import '../data/cdn_api.dart';
 import '../data/github_api.dart';
+import '../providers.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key, this.standalone = false});
+  final bool standalone;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -22,6 +25,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final _manifest = TextEditingController();
   final _imageRoot = TextEditingController();
   final _token = TextEditingController();
+  AppSettings? _saved;
+  String _themeMode = 'system';
   bool _filled = false;
   bool _obscure = true;
   bool _testing = false;
@@ -43,7 +48,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         manifestUrl: _manifest.text.trim(),
         imageRoot: _imageRoot.text.trim(),
         token: _token.text.trim(),
+        themeMode: _themeMode,
       );
+
+  bool get _dirty {
+    final saved = _saved;
+    if (!_filled || saved == null) return false;
+    final form = _formSettings();
+    return form.owner != saved.owner ||
+        form.repo != saved.repo ||
+        form.branch != saved.branch ||
+        form.cdnBase != saved.cdnBase ||
+        form.manifestUrl != saved.manifestUrl ||
+        form.imageRoot != saved.imageRoot ||
+        form.token != saved.token ||
+        form.themeMode != saved.themeMode;
+  }
 
   String? _validationError(AppSettings s) {
     final missing = <String>[];
@@ -57,25 +77,78 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     return missing.isEmpty ? null : '请先填写：${missing.join('、')}';
   }
 
-  Future<void> _save() async {
+  Future<bool> _save() async {
     final settings = _formSettings();
     final error = _validationError(settings);
     if (error != null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
-      return;
+      return false;
     }
     setState(() => _saving = true);
     try {
       await ref.read(settingsProvider.notifier).save(settings);
-      if (!mounted) return;
+      _saved = settings;
+      if (!mounted) return true;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('设置已保存，正在重新加载远程图库')),
       );
+      return true;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted) return false;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      return false;
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _resetForm() {
+    final saved = _saved ?? const AppSettings();
+    _owner.text = saved.owner;
+    _repo.text = saved.repo;
+    _branch.text = saved.branch;
+    _cdn.text = saved.cdnBase;
+    _manifest.text = saved.manifestUrl;
+    _imageRoot.text = saved.imageRoot;
+    _token.text = saved.token;
+    _themeMode = saved.themeMode;
+    setState(() {});
+  }
+
+  void _leave() {
+    final configured = ref.read(settingsProvider).valueOrNull?.isConfigured ?? false;
+    if (widget.standalone && !configured) {
+      SystemNavigator.pop();
+    } else {
+      ref.read(tabIndexProvider.notifier).state = 0;
+    }
+  }
+
+  Future<void> _confirmLeave() async {
+    final action = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('有未保存的修改'),
+        content: const Text('离开设置页会丢失当前填写的内容。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, 'discard'),
+            child: const Text('放弃修改'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, 'save'),
+            child: const Text('保存并离开'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'save') {
+      if (await _save() && mounted) _leave();
+    } else if (action == 'discard') {
+      _resetForm();
+      _leave();
     }
   }
 
@@ -144,6 +217,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
     if (settings != null && !_filled) {
       _filled = true;
+      _saved = settings;
+      _themeMode = settings.themeMode;
       _owner.text = settings.owner;
       _repo.text = settings.repo;
       _branch.text = settings.branch;
@@ -152,8 +227,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _imageRoot.text = settings.imageRoot;
       _token.text = settings.token;
     }
-    return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
+    final active = widget.standalone || ref.watch(tabIndexProvider) == 3;
+    return PopScope(
+      canPop: !active || (widget.standalone && !_dirty),
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || !active) return;
+        if (_dirty) {
+          _confirmLeave();
+        } else {
+          _leave();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: Text(_dirty ? '设置（未保存）' : '设置')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 28),
         children: [
@@ -229,6 +315,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  const Text('外观', style: TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey(_themeMode),
+                    initialValue: _themeMode,
+                    decoration: const InputDecoration(labelText: '主题模式'),
+                    items: const [
+                      DropdownMenuItem(value: 'system', child: Text('跟随系统')),
+                      DropdownMenuItem(value: 'light', child: Text('浅色')),
+                      DropdownMenuItem(value: 'dark', child: Text('深色')),
+                    ],
+                    onChanged: (v) => setState(() => _themeMode = v ?? 'system'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   const Text('GitHub 写入', style: TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 4),
                   const Text(
@@ -241,6 +351,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     obscureText: _obscure,
                     autocorrect: false,
                     enableSuggestions: false,
+                    onChanged: (_) => setState(() {}),
                     decoration: InputDecoration(
                       labelText: 'Personal Access Token',
                       hintText: 'github_pat_…',
@@ -298,13 +409,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ],
           ),
           const SizedBox(height: 16),
-          const Text(
-            '版本 1.0.0 · Android 远程版\n'
+          Text(
+            '版本 $kAppVersion${kSeedConfig ? ' · 特供配置版' : ' · Android 远程版'}\n'
             '浏览与复制链接不需要 Token；上传、移动、删除、恢复会直接产生 GitHub 提交。',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11, color: Colors.grey),
+            style: const TextStyle(fontSize: 11, color: Colors.grey),
           ),
         ],
+      ),
       ),
     );
   }
@@ -312,6 +424,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Widget _field(TextEditingController controller, String label, {String? hint}) {
     return TextField(
       controller: controller,
+      onChanged: (_) => setState(() {}),
+      autocorrect: false,
+      enableSuggestions: false,
+      textInputAction: TextInputAction.next,
       decoration: InputDecoration(labelText: label, hintText: hint),
     );
   }

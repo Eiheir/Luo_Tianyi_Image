@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/format.dart';
 import '../core/paths.dart';
@@ -23,18 +25,137 @@ class LibraryPage extends ConsumerStatefulWidget {
 }
 
 class _LibraryPageState extends ConsumerState<LibraryPage> {
+  static const _pCategory = 'lty.filter.category';
+  static const _pTheme = 'lty.filter.theme';
+  static const _pFormat = 'lty.filter.format';
+  static const _pSort = 'lty.filter.sort';
+  static const _pColumns = 'lty.grid.columns';
+
   final _searchCtrl = TextEditingController();
-  String _category = 'all';
-  String _theme = '';
-  String _sort = 'num';
+  final _gridCtrl = ScrollController();
+  String _sort = 'numAsc';
+  int _gridColumns = 3;
   bool _selectionMode = false;
   final Set<String> _selected = {};
   bool _busy = false;
 
   @override
+  void initState() {
+    super.initState();
+    _restorePrefs();
+  }
+
+  @override
   void dispose() {
     _searchCtrl.dispose();
+    _gridCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _restorePrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    final filter = LibraryFilter(
+      category: prefs.getString(_pCategory) ?? 'all',
+      theme: prefs.getString(_pTheme) ?? '',
+      format: prefs.getString(_pFormat) ?? '',
+    );
+    ref.read(libraryFilterProvider.notifier).state = filter;
+    var sort = prefs.getString(_pSort) ?? 'numAsc';
+    sort = switch (sort) {
+      'num' => 'numAsc',
+      'size' => 'sizeDesc',
+      'name' => 'numAsc',
+      'nameAsc' => 'numAsc',
+      'nameDesc' => 'numAsc',
+      _ => sort,
+    };
+    setState(() {
+      _sort = sort;
+      _gridColumns = (prefs.getInt(_pColumns) ?? 3).clamp(2, 4);
+    });
+  }
+
+  Future<void> _persistFilter(LibraryFilter filter) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_pCategory, filter.category);
+    await prefs.setString(_pTheme, filter.theme);
+    await prefs.setString(_pFormat, filter.format);
+  }
+
+  void _scrollToTop() {
+    if (_gridCtrl.hasClients) _gridCtrl.jumpTo(0);
+  }
+
+  void _setFilter(LibraryFilter next) {
+    ref.read(libraryFilterProvider.notifier).state = next;
+    setState(() => _selected.clear());
+    _scrollToTop();
+  }
+
+  void _setSort(String next) {
+    setState(() => _sort = next);
+    _scrollToTop();
+    unawaited(SharedPreferences.getInstance()
+        .then((prefs) => prefs.setString(_pSort, next)));
+  }
+
+  void _setGridColumns(int columns) {
+    setState(() => _gridColumns = columns.clamp(2, 4));
+    _scrollToTop();
+    unawaited(SharedPreferences.getInstance()
+        .then((prefs) => prefs.setInt(_pColumns, columns.clamp(2, 4))));
+  }
+
+  static const _sortShort = {
+    'numAsc': '序号 ↑',
+    'numDesc': '序号 ↓',
+    'sizeDesc': '体积 ↓',
+    'sizeAsc': '体积 ↑',
+    'pixelsDesc': '分辨率 ↓',
+    'pixelsAsc': '分辨率 ↑',
+    'format': '格式',
+  };
+
+  Future<void> _showSortSheet() async {
+    const options = <(String, String, String)>[
+      ('numAsc', '序号升序', '按分类 / 目录 / 编号从小到大'),
+      ('numDesc', '序号降序', '按分类 / 目录 / 编号从大到小'),
+      ('sizeDesc', '体积降序', '大文件优先'),
+      ('sizeAsc', '体积升序', '小文件优先'),
+      ('pixelsDesc', '分辨率降序', '像素面积大的优先'),
+      ('pixelsAsc', '分辨率升序', '像素面积小的优先'),
+      ('format', '按格式分组', 'JPG / PNG / WebP 等格式分组'),
+    ];
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 10),
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(18, 0, 18, 8),
+              child: Text('排序方式',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            ),
+            for (final (value, title, subtitle) in options)
+              ListTile(
+                title: Text(title),
+                subtitle: Text(subtitle,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.grey)),
+                trailing: _sort == value
+                    ? Icon(Icons.check_rounded,
+                        color: Theme.of(context).colorScheme.primary)
+                    : null,
+                onTap: () => Navigator.pop(context, value),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null && mounted) _setSort(selected);
   }
 
   static const _order = {
@@ -51,33 +172,55 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     return m == null ? 1 << 30 : (int.tryParse(m.group(0)!) ?? 1 << 30);
   }
 
-  List<RemoteImage> _filtered(List<RemoteImage> all) {
+  int _compareDefault(RemoteImage a, RemoteImage b) {
+    final ca = _order[a.category] ?? 9;
+    final cb = _order[b.category] ?? 9;
+    if (ca != cb) return ca.compareTo(cb);
+    final da = a.dir.compareTo(b.dir);
+    if (da != 0) return da;
+    final na = _numOf(a.name);
+    final nb = _numOf(b.name);
+    if (na != nb) return na.compareTo(nb);
+    return a.name.compareTo(b.name);
+  }
+
+  List<RemoteImage> _filtered(List<RemoteImage> all, LibraryFilter filter) {
     final kw = _searchCtrl.text.trim().toLowerCase();
     final list = all.where((i) {
-      if (_category != 'all' && i.category != _category) return false;
-      if (_category == 'emoticon' && _theme.isNotEmpty && (i.theme.isEmpty ? '默认' : i.theme) != _theme) return false;
+      if (filter.category != 'all' && i.category != filter.category) return false;
+      if (filter.category == 'emoticon' &&
+          filter.theme.isNotEmpty &&
+          (i.theme.isEmpty ? '默认' : i.theme) != filter.theme) {
+        return false;
+      }
+      if (filter.format.isNotEmpty && i.format != filter.format) return false;
       if (kw.isEmpty) return true;
       return i.rel.toLowerCase().contains(kw) || i.name.toLowerCase().contains(kw);
     }).toList();
     switch (_sort) {
-      case 'size':
+      case 'sizeDesc':
         list.sort((a, b) => b.size.compareTo(a.size));
         break;
-      case 'name':
-        list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      case 'sizeAsc':
+        list.sort((a, b) => a.size.compareTo(b.size));
         break;
-      default:
+      case 'pixelsDesc':
+        list.sort((a, b) => (b.width * b.height).compareTo(a.width * a.height));
+        break;
+      case 'pixelsAsc':
+        list.sort((a, b) => (a.width * a.height).compareTo(b.width * b.height));
+        break;
+      case 'format':
         list.sort((a, b) {
-          final ca = _order[a.category] ?? 9;
-          final cb = _order[b.category] ?? 9;
-          if (ca != cb) return ca.compareTo(cb);
-          final da = a.dir.compareTo(b.dir);
-          if (da != 0) return da;
-          final na = _numOf(a.name);
-          final nb = _numOf(b.name);
-          if (na != nb) return na.compareTo(nb);
-          return a.name.compareTo(b.name);
+          final f = a.format.compareTo(b.format);
+          return f != 0 ? f : _compareDefault(a, b);
         });
+        break;
+      case 'numDesc':
+        list.sort(_compareDefault);
+        return list.reversed.toList();
+      default:
+        list.sort(_compareDefault);
     }
     return list;
   }
@@ -112,6 +255,13 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
 
   void _toast(String text) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  void _clearFilters() {
+    _searchCtrl.clear();
+    ref.read(libraryFilterProvider.notifier).state = const LibraryFilter();
+    setState(() => _selected.clear());
+    _scrollToTop();
   }
 
   void _toggleSelect(String rel) {
@@ -251,60 +401,101 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final libAsync = ref.watch(libraryProvider);
     final settings = settingsAsync.valueOrNull;
     final all = libAsync.valueOrNull?.images ?? const <RemoteImage>[];
-    final filtered = _filtered(all);
+    final filter = ref.watch(libraryFilterProvider);
+    ref.listen<LibraryFilter>(libraryFilterProvider, (_, next) {
+      unawaited(_persistFilter(next));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToTop();
+      });
+    });
+    final filtered = _filtered(all, filter);
     final counts = _counts(all);
-    final width = MediaQuery.of(context).size.width;
-    final cross = width >= 900 ? 4 : (width >= 620 ? 3 : 2);
+    final formats = all
+        .map((i) => i.format)
+        .where((f) => f.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    final hasFilter = _searchCtrl.text.trim().isNotEmpty || filter.isActive;
+    final cross = _gridColumns.clamp(2, 4);
+    final active = ref.watch(tabIndexProvider) == 0;
+    final selecting = _selectionMode || _selected.isNotEmpty;
 
-    return Scaffold(
+    return PopScope(
+      canPop: !active || !selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && active && selecting) _clearSelection();
+      },
+      child: Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('洛佬の美图'),
-            Text(
-              libAsync.valueOrNull == null
-                  ? '远程图库'
-                  : '远程 · ${all.length} 张${libAsync.valueOrNull!.source == 'optimistic' ? ' · 待清单同步' : ''}',
-              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w400, color: Colors.grey),
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: '选择模式',
-            onPressed: () => setState(() => _selectionMode = !_selectionMode),
-            icon: Icon(_selectionMode ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded),
-          ),
-          PopupMenuButton<String>(
-            tooltip: '更多',
-            onSelected: (v) {
-              if (v == 'dedup' && all.isNotEmpty) {
-                Navigator.of(context).push(MaterialPageRoute(
-                  builder: (_) => DedupPage(images: all),
-                ));
-              } else if (v == 'trash' && settings != null) {
-                Navigator.of(context).push(MaterialPageRoute(
-                  builder: (_) => const TrashPage(),
-                ));
-              }
-            },
-            itemBuilder: (context) => const [
-              PopupMenuItem(value: 'dedup', child: Text('查重扫描')),
-              PopupMenuItem(value: 'trash', child: Text('远程回收站')),
-            ],
-          ),
-          IconButton(
-            tooltip: '刷新',
-            onPressed: libAsync.isLoading ? null : _refresh,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-          IconButton(
-            tooltip: '上传',
-            onPressed: () => ref.read(tabIndexProvider.notifier).state = 1,
-            icon: const Icon(Icons.cloud_upload_outlined),
-          ),
-        ],
+        title: _selectionMode || _selected.isNotEmpty
+            ? Text('已选 ${_selected.length}')
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('洛佬の美图'),
+                  Text(
+                    libAsync.valueOrNull == null
+                        ? '远程图库'
+                        : '远程 · ${all.length} 张${libAsync.valueOrNull!.source == 'optimistic' ? ' · 待清单同步' : ''}',
+                    style: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w400, color: Colors.grey),
+                  ),
+                ],
+              ),
+        actions: _selectionMode || _selected.isNotEmpty
+            ? [
+                IconButton(
+                  tooltip: '全选当前筛选',
+                  onPressed: filtered.isEmpty
+                      ? null
+                      : () => setState(() {
+                            _selectionMode = true;
+                            _selected.addAll(filtered.map((e) => e.rel));
+                          }),
+                  icon: const Icon(Icons.select_all_rounded),
+                ),
+                IconButton(
+                  tooltip: '退出选择',
+                  onPressed: _clearSelection,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ]
+            : [
+                IconButton(
+                  tooltip: '选择模式',
+                  onPressed: () => setState(() => _selectionMode = true),
+                  icon: const Icon(Icons.check_box_outlined),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '更多',
+                  onSelected: (v) {
+                    if (v == 'dedup' && all.isNotEmpty) {
+                      Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => DedupPage(images: all),
+                      ));
+                    } else if (v == 'trash' && settings != null) {
+                      Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => const TrashPage(),
+                      ));
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(value: 'dedup', child: Text('查重扫描')),
+                    PopupMenuItem(value: 'trash', child: Text('远程回收站')),
+                  ],
+                ),
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed: libAsync.isLoading ? null : _refresh,
+                  icon: const Icon(Icons.refresh_rounded),
+                ),
+                IconButton(
+                  tooltip: '上传',
+                  onPressed: () => ref.read(tabIndexProvider.notifier).state = 1,
+                  icon: const Icon(Icons.cloud_upload_outlined),
+                ),
+              ],
       ),
       body: Column(
         children: [
@@ -318,55 +509,58 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 suffixIcon: _searchCtrl.text.isEmpty
                     ? null
                     : IconButton(
-                        onPressed: () => setState(() {
+                        onPressed: () {
                           _searchCtrl.clear();
-                          _selected.clear();
-                        }),
+                          setState(() => _selected.clear());
+                          _scrollToTop();
+                        },
                         icon: const Icon(Icons.close_rounded, size: 18),
                       ),
               ),
-              onChanged: (_) => setState(() => _selected.clear()),
+              onChanged: (_) {
+                setState(() => _selected.clear());
+                _scrollToTop();
+              },
             ),
           ),
-          SizedBox(
-            height: 46,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+            child: Row(
               children: [
-                for (final c in ['all', 'heng', 'shu', 'avatar', 'emoticon', 'temporary'])
+                for (final c in [
+                  'all',
+                  'heng',
+                  'shu',
+                  'avatar',
+                  'emoticon',
+                  'temporary',
+                  'other'
+                ])
                   if (c == 'all' || (counts[c] ?? 0) > 0)
                     Padding(
                       padding: const EdgeInsets.only(right: 6),
                       child: ChoiceChip(
                         label: Text('${kCategoryNames[c]} ${counts[c] ?? 0}'),
-                        selected: _category == c,
-                        onSelected: (_) => setState(() {
-                          _category = c;
-                          _theme = '';
-                          _selected.clear();
-                        }),
+                        selected: filter.category == c,
+                        onSelected: (_) => _setFilter(filter.copyWith(category: c, theme: '')),
                       ),
                     ),
               ],
             ),
           ),
-          if (_category == 'emoticon')
-            SizedBox(
-              height: 38,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.fromLTRB(22, 4, 14, 0),
+          if (filter.category == 'emoticon')
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(22, 4, 14, 0),
+              child: Row(
                 children: [
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
                       label: Text('全部主题 ${counts['emoticon'] ?? 0}'),
-                      selected: _theme.isEmpty,
-                      onSelected: (_) => setState(() {
-                        _theme = '';
-                        _selected.clear();
-                      }),
+                      selected: filter.theme.isEmpty,
+                      onSelected: (_) => _setFilter(filter.copyWith(theme: '')),
                     ),
                   ),
                   for (final e in (_themeCounts(all).entries.toList()
@@ -375,11 +569,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       padding: const EdgeInsets.only(right: 6),
                       child: ChoiceChip(
                         label: Text('${e.key} ${e.value}'),
-                        selected: _theme == e.key,
-                        onSelected: (_) => setState(() {
-                          _theme = e.key;
-                          _selected.clear();
-                        }),
+                        selected: filter.theme == e.key,
+                        onSelected: (_) => _setFilter(filter.copyWith(theme: e.key)),
                       ),
                     ),
                 ],
@@ -389,19 +580,66 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
             child: Row(
               children: [
-                Text('${filtered.length} 张${_category == 'emoticon' && _theme.isNotEmpty ? ' · $_theme' : ''}',
-                    style: const TextStyle(fontSize: 12.5, color: Colors.grey)),
-                const Spacer(),
-                DropdownButton<String>(
-                  value: _sort,
-                  underline: const SizedBox.shrink(),
-                  style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurface),
-                  items: const [
-                    DropdownMenuItem(value: 'num', child: Text('目录 / 序号')),
-                    DropdownMenuItem(value: 'size', child: Text('体积降序')),
-                    DropdownMenuItem(value: 'name', child: Text('文件名')),
+                Expanded(
+                  child: Text(
+                    '${filtered.length} 张'
+                    '${filter.category == 'emoticon' && filter.theme.isNotEmpty ? ' · ${filter.theme}' : ''}'
+                    '${filter.format.isNotEmpty ? ' · ${formatShort(filter.format)}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12.5, color: Colors.grey),
+                  ),
+                ),
+                if (hasFilter)
+                  IconButton(
+                    tooltip: '清除筛选',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _clearFilters,
+                    icon: const Icon(Icons.filter_alt_off_rounded, size: 18),
+                  ),
+                PopupMenuButton<int>(
+                  tooltip: '每行图片数',
+                  icon: const Icon(Icons.grid_view_rounded, size: 18),
+                  onSelected: _setGridColumns,
+                  itemBuilder: (context) => [
+                    for (final n in const [2, 3, 4])
+                      PopupMenuItem(
+                        value: n,
+                        child: Row(
+                          children: [
+                            Text('每行 $n 张'),
+                            const Spacer(),
+                            if (_gridColumns == n)
+                              const Icon(Icons.check_rounded, size: 16),
+                          ],
+                        ),
+                      ),
                   ],
-                  onChanged: (v) => setState(() => _sort = v ?? 'num'),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '格式筛选',
+                  icon: Badge(
+                    isLabelVisible: filter.format.isNotEmpty,
+                    child: const Icon(Icons.filter_alt_outlined, size: 18),
+                  ),
+                  onSelected: (v) => _setFilter(filter.copyWith(format: v)),
+                  itemBuilder: (context) => [
+                    const PopupMenuItem(value: '', child: Text('全部格式')),
+                    for (final f in formats)
+                      PopupMenuItem(value: f, child: Text(formatShort(f))),
+                  ],
+                ),
+                TextButton.icon(
+                  onPressed: _showSortSheet,
+                  icon: const Icon(Icons.swap_vert_rounded, size: 17),
+                  label: Text(_sortShort[_sort] ?? '排序'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 36),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    textStyle: const TextStyle(fontSize: 12.5),
+                  ),
                 ),
               ],
             ),
@@ -425,6 +663,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           Expanded(child: _buildBody(libAsync, settings, filtered, cross)),
         ],
       ),
+      ),
     );
   }
 
@@ -434,37 +673,70 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       return const Center(child: CircularProgressIndicator());
     }
     if (libAsync.hasError && !libAsync.hasValue) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.cloud_off_rounded, size: 46, color: Colors.orange),
-              const SizedBox(height: 12),
-              const Text('远程清单加载失败'),
-              const SizedBox(height: 6),
-              Text('${libAsync.error}', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-              const SizedBox(height: 15),
-              FilledButton(onPressed: _refresh, child: const Text('重试')),
-            ],
-          ),
+      return RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(24, 80, 24, 24),
+          children: [
+            const Icon(Icons.cloud_off_rounded, size: 46, color: Colors.orange),
+            const SizedBox(height: 12),
+            const Center(child: Text('远程清单加载失败')),
+            const SizedBox(height: 6),
+            Text('${libAsync.error}',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            const SizedBox(height: 15),
+            Center(child: FilledButton(onPressed: _refresh, child: const Text('重试'))),
+          ],
         ),
       );
     }
     if (filtered.isEmpty) {
-      return const Center(child: Text('没有符合条件的图片'));
+      final filter = ref.watch(libraryFilterProvider);
+      final hasFilter = _searchCtrl.text.trim().isNotEmpty || filter.isActive;
+      return RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(24, 100, 24, 24),
+          children: [
+            Icon(
+              hasFilter ? Icons.search_off_rounded : Icons.photo_library_outlined,
+              size: 44,
+              color: Colors.grey,
+            ),
+            const SizedBox(height: 10),
+            Center(
+              child: Text(hasFilter ? '没有符合筛选的图片' : '图库还是空的',
+                  style: const TextStyle(color: Colors.grey)),
+            ),
+            if (hasFilter) ...[
+              const SizedBox(height: 8),
+              Center(
+                child: TextButton.icon(
+                  onPressed: _clearFilters,
+                  icon: const Icon(Icons.filter_alt_off_rounded, size: 18),
+                  label: const Text('清除筛选'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
     }
     if (settings == null) return const Center(child: CircularProgressIndicator());
     return RefreshIndicator(
       onRefresh: _refresh,
       child: GridView.builder(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 18),
+        controller: _gridCtrl,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.fromLTRB(6, 3, 6, 14),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: cross,
-          mainAxisSpacing: 10,
-          crossAxisSpacing: 10,
-          childAspectRatio: 0.74,
+          mainAxisSpacing: 5,
+          crossAxisSpacing: 5,
+          childAspectRatio: cross >= 4 ? 0.78 : 0.74,
         ),
         itemCount: filtered.length,
         itemBuilder: (context, index) {
@@ -476,6 +748,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             settings: settings,
             selected: selected,
             selectionMode: _selectionMode,
+            compact: cross >= 4,
             onTap: () {
               if (_selectionMode || _selected.isNotEmpty) {
                 _toggleSelect(image.rel);
@@ -485,7 +758,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 ));
               }
             },
-            onLongPress: () => _toggleSelect(image.rel),
+            onLongPress: () {
+              HapticFeedback.mediumImpact();
+              _toggleSelect(image.rel);
+            },
             onCheck: () => _toggleSelect(image.rel),
           );
         },
@@ -501,6 +777,7 @@ class _ImageCard extends StatelessWidget {
     required this.settings,
     required this.selected,
     required this.selectionMode,
+    required this.compact,
     required this.onTap,
     required this.onLongPress,
     required this.onCheck,
@@ -510,6 +787,7 @@ class _ImageCard extends StatelessWidget {
   final AppSettings settings;
   final bool selected;
   final bool selectionMode;
+  final bool compact;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
   final VoidCallback onCheck;
@@ -517,13 +795,20 @@ class _ImageCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Material(
-      color: Theme.of(context).cardTheme.color,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onLongPress: onLongPress,
+    final meta = '${kCategoryNames[image.category] ?? image.category}'
+        '${image.dimensions.isEmpty ? '' : '，${image.dimensions}'}'
+        '，${fmtBytes(image.size)}';
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '${image.name}，$meta${selected ? '，已选中' : ''}',
+      child: Material(
+        color: Theme.of(context).cardTheme.color,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          onLongPress: onLongPress,
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
@@ -562,35 +847,63 @@ class _ImageCard extends StatelessWidget {
                           ),
                         ),
                       ),
+                    if (compact)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(4, 10, 4, 3),
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.transparent, Colors.black54],
+                            ),
+                          ),
+                          child: Text(
+                            image.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(8, 6, 8, 7),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      image.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${kCategoryNames[image.category] ?? image.category}'
-                      '${image.dimensions.isEmpty ? '' : ' · ${image.dimensions}'}'
-                      ' · ${fmtBytes(image.size)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 10.5, color: Colors.grey),
-                    ),
-                  ],
+              if (!compact)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 7),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        image.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${kCategoryNames[image.category] ?? image.category}'
+                        '${image.dimensions.isEmpty ? '' : ' · ${image.dimensions}'}'
+                        ' · ${fmtBytes(image.size)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 10.5, color: Colors.grey),
+                      ),
+                    ],
                 ),
               ),
             ],
           ),
         ),
+      ),
       ),
     );
   }

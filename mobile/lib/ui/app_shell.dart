@@ -7,7 +7,6 @@ import 'library_page.dart';
 import 'settings_page.dart';
 import 'stats_page.dart';
 import 'upload_page.dart';
-
 class AppShell extends ConsumerWidget {
   const AppShell({super.key});
 
@@ -57,9 +56,10 @@ class AppShell extends ConsumerWidget {
 
     final current = settings.valueOrNull;
     if (current == null) return const SizedBox.shrink();
-    if (!current.isConfigured) return const SettingsPage();
+    if (!current.isConfigured) return const SettingsPage(standalone: true);
 
     final index = ref.watch(tabIndexProvider);
+    final task = ref.watch(uploadTaskProvider);
     return Scaffold(
       body: IndexedStack(
         index: index,
@@ -70,29 +70,45 @@ class AppShell extends ConsumerWidget {
           SettingsPage(),
         ],
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: index,
-        onDestinationSelected: (v) => ref.read(tabIndexProvider.notifier).state = v,
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.photo_library_outlined),
-            selectedIcon: Icon(Icons.photo_library_rounded),
-            label: '图库',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.cloud_upload_outlined),
-            selectedIcon: Icon(Icons.cloud_upload_rounded),
-            label: '上传',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.insights_outlined),
-            selectedIcon: Icon(Icons.insights_rounded),
-            label: '统计',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings_rounded),
-            label: '设置',
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (task?.busy == true)
+            LinearProgressIndicator(
+              value: task!.total == 0 ? null : task.done / task.total,
+              minHeight: 2,
+            ),
+          NavigationBar(
+            selectedIndex: index,
+            onDestinationSelected: (v) => ref.read(tabIndexProvider.notifier).state = v,
+            destinations: [
+              const NavigationDestination(
+                icon: Icon(Icons.photo_library_outlined),
+                selectedIcon: Icon(Icons.photo_library_rounded),
+                label: '图库',
+              ),
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: task?.busy == true,
+                  child: const Icon(Icons.cloud_upload_outlined),
+                ),
+                selectedIcon: Badge(
+                  isLabelVisible: task?.busy == true,
+                  child: const Icon(Icons.cloud_upload_rounded),
+                ),
+                label: '上传',
+              ),
+              const NavigationDestination(
+                icon: Icon(Icons.insights_outlined),
+                selectedIcon: Icon(Icons.insights_rounded),
+                label: '统计',
+              ),
+              const NavigationDestination(
+                icon: Icon(Icons.settings_outlined),
+                selectedIcon: Icon(Icons.settings_rounded),
+                label: '设置',
+              ),
+            ],
           ),
         ],
       ),

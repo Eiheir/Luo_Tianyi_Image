@@ -22,7 +22,13 @@ class StatsPage extends ConsumerWidget {
     final lib = ref.watch(libraryProvider);
     final settings = ref.watch(settingsProvider).valueOrNull;
     final manifest = lib.valueOrNull;
-    return Scaffold(
+    final active = ref.watch(tabIndexProvider) == 2;
+    return PopScope(
+      canPop: !active,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && active) ref.read(tabIndexProvider.notifier).state = 0;
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: const Text('统计'),
         actions: [
@@ -55,6 +61,7 @@ class StatsPage extends ConsumerWidget {
                   ),
                 )
               : _StatsBody(manifest: manifest!, settings: settings),
+      ),
     );
   }
 }
@@ -82,6 +89,11 @@ class _StatsBody extends ConsumerWidget {
     final maxFmt = formats.isEmpty ? 1 : formats.first.value.length;
     final commits = ref.watch(_commitsProvider);
     final hasToken = settings?.hasToken ?? false;
+
+    void jump(LibraryFilter filter) {
+      ref.read(libraryFilterProvider.notifier).state = filter;
+      ref.read(tabIndexProvider.notifier).state = 0;
+    }
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
@@ -124,6 +136,7 @@ class _StatsBody extends ConsumerWidget {
                     count: e.value.length,
                     max: maxCat,
                     trailing: '${e.value.length} 张 · ${fmtBytes(e.value.fold<int>(0, (s, i) => s + i.size))}',
+                    onTap: () => jump(LibraryFilter(category: e.key)),
                   ),
               ],
             ),
@@ -144,6 +157,7 @@ class _StatsBody extends ConsumerWidget {
                     count: e.value.length,
                     max: maxFmt,
                     trailing: '${e.value.length} 张 · ${fmtBytes(e.value.fold<int>(0, (s, i) => s + i.size))}',
+                    onTap: () => jump(LibraryFilter(format: e.key)),
                   ),
               ],
             ),
@@ -269,36 +283,49 @@ class _StatCard extends StatelessWidget {
 }
 
 class _BarRow extends StatelessWidget {
-  const _BarRow({required this.label, required this.count, required this.max, this.trailing = ''});
+  const _BarRow({
+    required this.label,
+    required this.count,
+    required this.max,
+    this.trailing = '',
+    this.onTap,
+  });
   final String label;
   final int count;
   final int max;
   final String trailing;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          SizedBox(width: 64, child: Text(label, style: const TextStyle(fontSize: 12))),
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(5),
-              child: LinearProgressIndicator(
-                value: max == 0 ? 0 : count / max,
-                minHeight: 10,
-                backgroundColor: scheme.surfaceContainerHighest,
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          children: [
+            SizedBox(width: 64, child: Text(label, style: const TextStyle(fontSize: 12))),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(5),
+                child: LinearProgressIndicator(
+                  value: max == 0 ? 0 : count / max,
+                  minHeight: 10,
+                  backgroundColor: scheme.surfaceContainerHighest,
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            width: 108,
-            child: Text(trailing, textAlign: TextAlign.right, style: const TextStyle(fontSize: 11, color: Colors.grey)),
-          ),
-        ],
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 108,
+              child: Text(trailing,
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(fontSize: 11, color: Colors.grey)),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -49,8 +49,8 @@ class PreparedImage {
   final String notice;
 
   int get size => bytes.length;
-  String get originalBlobSha => _blobSha(originalBytes);
-  String get blobSha => _blobSha(bytes);
+  late final String originalBlobSha = _blobSha(originalBytes);
+  late final String blobSha = _blobSha(bytes);
 }
 
 String _blobSha(Uint8List bytes) {
@@ -77,6 +77,32 @@ Future<List<int>> _dims(Uint8List bytes) async {
   }
 }
 
+bool _containsAscii(Uint8List bytes, String needle) {
+  final code = needle.codeUnits;
+  outer:
+  for (var i = 0; i <= bytes.length - code.length; i++) {
+    for (var j = 0; j < code.length; j++) {
+      if (bytes[i + j] != code[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+/// GIF、APNG、动态 WebP 都按动图处理，避免压缩后丢帧。
+bool _isAnimated(Uint8List bytes, String ext) {
+  switch (ext) {
+    case 'gif':
+      return true;
+    case 'png':
+      return _containsAscii(bytes, 'acTL');
+    case 'webp':
+      return _containsAscii(bytes, 'ANIM') || _containsAscii(bytes, 'ANMF');
+    default:
+      return false;
+  }
+}
+
 Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
   final original = await file.readAsBytes();
   if (original.length > 60 * 1024 * 1024) {
@@ -84,10 +110,10 @@ Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
   }
   const publishable = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif'};
   final sourceExt = extOf(file.path);
-  final animated = sourceExt == 'gif';
+  final animated = _isAnimated(original, sourceExt);
   var targetExt = options.format == 'keep' ? sourceExt : options.format;
   if (targetExt == 'jpeg') targetExt = 'jpg';
-  if (animated) targetExt = 'gif';
+  if (animated) targetExt = sourceExt;
   if (!publishable.contains(targetExt)) targetExt = 'jpg';
 
   var bytes = original;
@@ -126,9 +152,13 @@ Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
       notice = '压缩失败，已保留原文件：$e';
       targetExt = sourceExt;
     }
-  } else if (animated && options.format != 'keep') {
-    notice = '动图保留原始 GIF（转换会丢失动画）';
-    targetExt = 'gif';
+  } else if (animated) {
+    if (options.format != 'keep') {
+      notice = '动图保留原始 ${sourceExt.toUpperCase()}（转换会丢失动画）';
+    } else if (options.stripMeta) {
+      notice = '动图保留原文件（剥离元数据需要重编码，会丢帧）';
+    }
+    targetExt = sourceExt;
   }
   final dims = await _dims(bytes);
   final rawDims = dims[0] > 0 ? dims : origDims;

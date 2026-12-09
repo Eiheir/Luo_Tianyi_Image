@@ -78,14 +78,20 @@ class DedupService {
     List<RemoteImage> images, {
     int threshold = 7,
     void Function(DedupProgress)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     final candidates = images.where((i) => i.thumb.isNotEmpty || i.large.isNotEmpty).toList();
     final hashes = List<List<int>?>.filled(candidates.length, null);
     var done = 0;
     var cursor = 0;
+    var cancelled = false;
     const workers = 4;
     Future<void> worker() async {
       while (true) {
+        if (isCancelled?.call() ?? false) {
+          cancelled = true;
+          return;
+        }
         final idx = cursor++;
         if (idx >= candidates.length) return;
         final image = candidates[idx];
@@ -101,6 +107,7 @@ class DedupService {
     }
 
     await Future.wait(List.generate(workers, (_) => worker()));
+    if (cancelled || (isCancelled?.call() ?? false)) return const [];
 
     final parent = List<int>.generate(candidates.length, (i) => i);
     int find(int x) {
@@ -131,6 +138,7 @@ class DedupService {
           lastReport = pairs;
           onProgress?.call(DedupProgress(candidates.length, candidates.length, '比对 $pairs 对'));
           await Future<void>.delayed(Duration.zero);
+          if (isCancelled?.call() ?? false) return const [];
         }
       }
     }

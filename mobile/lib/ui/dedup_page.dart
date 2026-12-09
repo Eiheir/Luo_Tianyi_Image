@@ -20,13 +20,20 @@ class DedupPage extends ConsumerStatefulWidget {
 
 class _DedupPageState extends ConsumerState<DedupPage> {
   List<DupGroup> _groups = [];
+  final Map<String, String> _keepers = {};
   bool _loading = false;
   bool _similar = false;
   bool _busy = false;
+  bool _cancelRequested = false;
   String _label = '';
   int _done = 0;
   int _total = 0;
   bool _started = false;
+
+  String _groupKey(DupGroup group) => group.images.first.rel;
+
+  String _keepRel(DupGroup group) =>
+      _keepers[_groupKey(group)] ?? bestOfGroup(group.images).rel;
 
   @override
   void initState() {
@@ -80,6 +87,7 @@ class _DedupPageState extends ConsumerState<DedupPage> {
     setState(() {
       _loading = true;
       _similar = true;
+      _cancelRequested = false;
       _groups = [];
       _done = 0;
       _total = widget.images.length;
@@ -90,6 +98,7 @@ class _DedupPageState extends ConsumerState<DedupPage> {
       final service = _service();
       final groups = await service.similarGroups(
         widget.images,
+        isCancelled: () => _cancelRequested,
         onProgress: (p) {
           if (!mounted) return;
           setState(() {
@@ -100,10 +109,12 @@ class _DedupPageState extends ConsumerState<DedupPage> {
         },
       );
       if (!mounted) return;
+      final cancelled = _cancelRequested;
       setState(() {
+        _cancelRequested = false;
         _groups = groups;
         _loading = false;
-        _label = '相似扫描完成';
+        _label = cancelled ? '已取消' : '相似扫描完成';
       });
     } catch (e) {
       if (!mounted) return;
@@ -116,7 +127,10 @@ class _DedupPageState extends ConsumerState<DedupPage> {
     if (_busy) return;
     final settings = ref.read(settingsProvider).valueOrNull;
     if (settings == null) return;
-    final keep = bestOfGroup(group.images);
+    final keep = group.images.firstWhere(
+      (i) => i.rel == _keepRel(group),
+      orElse: () => bestOfGroup(group.images),
+    );
     final trash = group.images.where((i) => i.rel != keep.rel).toList();
     if (trash.isEmpty) return;
     final ok = await showDialog<bool>(
@@ -164,16 +178,26 @@ class _DedupPageState extends ConsumerState<DedupPage> {
       appBar: AppBar(
         title: const Text('查重扫描'),
         actions: [
-          IconButton(
-            tooltip: '完全重复',
-            onPressed: _loading ? null : _runExact,
-            icon: const Icon(Icons.fingerprint_rounded),
-          ),
-          IconButton(
-            tooltip: '相似图片',
-            onPressed: _loading ? null : _runSimilar,
-            icon: const Icon(Icons.blur_on_rounded),
-          ),
+          if (_loading && _similar)
+            IconButton(
+              tooltip: '取消扫描',
+              onPressed: _cancelRequested
+                  ? null
+                  : () => setState(() => _cancelRequested = true),
+              icon: const Icon(Icons.stop_circle_outlined),
+            )
+          else ...[
+            IconButton(
+              tooltip: '完全重复',
+              onPressed: _loading ? null : _runExact,
+              icon: const Icon(Icons.fingerprint_rounded),
+            ),
+            IconButton(
+              tooltip: '相似图片',
+              onPressed: _loading ? null : _runSimilar,
+              icon: const Icon(Icons.blur_on_rounded),
+            ),
+          ],
         ],
       ),
       body: Column(
@@ -199,9 +223,19 @@ class _DedupPageState extends ConsumerState<DedupPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(Icons.task_alt_rounded, size: 44, color: Colors.green),
+                            Icon(
+                              _label == '已取消'
+                                  ? Icons.cancel_outlined
+                                  : Icons.task_alt_rounded,
+                              size: 44,
+                              color: _label == '已取消' ? Colors.grey : Colors.green,
+                            ),
                             const SizedBox(height: 10),
-                            Text(_loading ? '扫描中…' : '没有发现${_similar ? '相似' : '完全重复'}图片'),
+                            Text(_loading
+                                ? '扫描中…'
+                                : _label == '已取消'
+                                    ? '扫描已取消'
+                                    : '没有发现${_similar ? '相似' : '完全重复'}图片'),
                           ],
                         ),
                       )
@@ -215,6 +249,8 @@ class _DedupPageState extends ConsumerState<DedupPage> {
                             index: index,
                             settings: settings,
                             busy: _busy,
+                            keepRel: _keepRel(group),
+                            onKeep: (rel) => setState(() => _keepers[_groupKey(group)] = rel),
                             onDeleteOthers: () => _deleteOthers(group),
                           );
                         },
@@ -232,6 +268,8 @@ class _GroupCard extends StatelessWidget {
     required this.index,
     required this.settings,
     required this.busy,
+    required this.keepRel,
+    required this.onKeep,
     required this.onDeleteOthers,
   });
 
@@ -239,11 +277,16 @@ class _GroupCard extends StatelessWidget {
   final int index;
   final AppSettings? settings;
   final bool busy;
+  final String keepRel;
+  final ValueChanged<String> onKeep;
   final VoidCallback onDeleteOthers;
 
   @override
   Widget build(BuildContext context) {
-    final keep = bestOfGroup(group.images);
+    final keep = group.images.firstWhere(
+      (i) => i.rel == keepRel,
+      orElse: () => bestOfGroup(group.images),
+    );
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: Padding(
@@ -264,7 +307,7 @@ class _GroupCard extends StatelessWidget {
                 FilledButton.tonalIcon(
                   onPressed: busy ? null : onDeleteOthers,
                   icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                  label: const Text('保留最佳'),
+                  label: const Text('清理其余'),
                 ),
               ],
             ),
@@ -298,14 +341,43 @@ class _GroupCard extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
-                            child: settings == null
-                                ? const SizedBox()
-                                : CachedNetworkImage(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                if (settings == null)
+                                  const SizedBox()
+                                else
+                                  CachedNetworkImage(
                                     imageUrl: image.thumbUrl(settings!.cdnBase),
                                     fit: BoxFit.cover,
                                     width: double.infinity,
                                     memCacheWidth: 220,
                                   ),
+                                Positioned(
+                                  top: 4,
+                                  right: 4,
+                                  child: GestureDetector(
+                                    onTap: () => onKeep(image.rel),
+                                    child: Container(
+                                      width: 24,
+                                      height: 24,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: isBest ? Colors.green : Colors.black45,
+                                        border: Border.all(color: Colors.white, width: 1.2),
+                                      ),
+                                      child: Icon(
+                                        isBest
+                                            ? Icons.check_rounded
+                                            : Icons.radio_button_unchecked_rounded,
+                                        size: 15,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                           Padding(
                             padding: const EdgeInsets.all(4),
@@ -325,7 +397,12 @@ class _GroupCard extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              '推荐保留：${keep.name} · ${keep.dimensions} · ${fmtBytes(keep.size)}',
+              '点缩略图右上角可改选保留项；点图片预览。',
+              style: const TextStyle(fontSize: 11, color: Colors.grey),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              '当前保留：${keep.name} · ${keep.dimensions} · ${fmtBytes(keep.size)}',
               style: const TextStyle(fontSize: 11.5, color: Colors.grey),
             ),
           ],
