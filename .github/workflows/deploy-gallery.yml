@@ -106,6 +106,12 @@ jobs:
 
           mkdir -p worker/assets/LTYpicture
           cp -r LTYpicture/. worker/assets/LTYpicture/
+          # LTYpicture 里还有 attribution.json 等公开标注文件；Worker 只部署图片资产，
+          # 非图片文件必须剔除，否则 split-assets 的“原图数 + 清单/头”校验会多算 1 个
+          find worker/assets/LTYpicture -type f \
+            ! \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' \
+                 -o -iname '*.bmp' -o -iname '*.webp' -o -iname '*.avif' \
+                 -o -iname '*.heic' -o -iname '*.heif' \) -delete
           # Workers 单文件上限 25MiB：现场压缩超限原图，否则 wrangler 会拒绝部署
           node scripts/gallery-assets/compress-oversized-ci.mjs --root worker/assets
           node "$BUILD_SCRIPT" \
