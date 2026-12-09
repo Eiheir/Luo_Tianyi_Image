@@ -1,8 +1,10 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../core/dhash.dart';
 import '../core/paths.dart';
 import '../core/settings.dart';
+import 'fingerprint_store.dart';
 import 'github_api.dart';
 import 'image_prepare.dart';
 
@@ -19,6 +21,7 @@ class UploadResult {
     this.width = 0,
     this.height = 0,
     this.ext = '',
+    this.contentHash = '',
   });
 
   final String sourceName;
@@ -30,12 +33,24 @@ class UploadResult {
   final int width;
   final int height;
   final String ext;
+
+  /// 最终字节的内容 sha1 前 8 位，用于乐观条目的稳定键
+  final String contentHash;
 }
 
 class UploadService {
-  UploadService({required this.settings, required this.github});
+  UploadService({
+    required this.settings,
+    required this.github,
+    this.fingerprints,
+  });
+
   final AppSettings settings;
   final GithubApi github;
+  final FingerprintStore? fingerprints;
+
+  static const _maxChunkFiles = 8;
+  static const _maxChunkBytes = 40 * 1024 * 1024;
 
   Future<List<UploadResult>> uploadFiles(
     List<File> files,
@@ -53,22 +68,77 @@ class UploadService {
       if (e.type != 'blob') continue;
       occupied.add(e.path);
       if (e.sha.isNotEmpty && e.path.startsWith(rootPrefix)) {
-        existingBySha.putIfAbsent(e.sha, () => relOfRepoPath(e.path, imageRoot: settings.imageRoot));
+        existingBySha.putIfAbsent(
+          e.sha,
+          () => relOfRepoPath(e.path, imageRoot: settings.imageRoot),
+        );
       }
     }
 
     final results = <UploadResult>[];
-    final newFiles = <String, Uint8List>{};
-    final plannedRels = <String>[];
+    var done = 0;
+    var newFiles = <String, Uint8List>{};
+    var chunkResults = <UploadResult>[];
+    final chunkPrepared = <String, PreparedImage>{};
+    var chunkBytes = 0;
+    var chunkIndex = 0;
+    final committed = <String>{};
     final batchShaSeen = <String, String>{};
+    final batchNear = <MapEntry<String, List<int>>>[];
+    String? fatalError;
+
+    Future<String?> flushChunk() async {
+      if (newFiles.isEmpty) return null;
+      chunkIndex++;
+      onProgress?.call(done, total, '提交第 $chunkIndex 批…');
+      final skipped = results
+          .where((r) => r.status == UploadStatus.skipped)
+          .length;
+      final summary = 'Android 上传 ${newFiles.length} 张'
+          '${chunkIndex > 1 ? '（第 $chunkIndex 批）' : ''}'
+          '${chunkIndex == 1 && skipped > 0 ? '，跳过 $skipped 张重复' : ''}';
+      final message = chunkIndex == 1 && options.message.trim().isNotEmpty
+          ? '$summary\n\n${options.message.trim()}'
+          : summary;
+      try {
+        await github.commitChanges(message: message, newFiles: newFiles);
+      } catch (e) {
+        final failedNote = '提交失败：$e';
+        for (var i = 0; i < results.length; i++) {
+          final r = results[i];
+          if (r.status == UploadStatus.ok && !committed.contains(r.rel)) {
+            results[i] = _failedFrom(r, failedNote);
+          }
+        }
+        return failedNote;
+      }
+      final prints = <String, FingerprintEntry>{};
+      for (final entry in chunkPrepared.entries) {
+        committed.add(entry.key);
+        existingBySha.putIfAbsent(entry.value.originalBlobSha, () => entry.key);
+        existingBySha.putIfAbsent(entry.value.blobSha, () => entry.key);
+        prints[entry.value.contentHash] =
+            FingerprintEntry(dhash: entry.value.dhash, rel: entry.key);
+      }
+      try {
+        await fingerprints?.putAll(prints);
+      } catch (_) {
+        // 指纹缓存失败不影响已经提交的上传
+      }
+      newFiles = <String, Uint8List>{};
+      chunkResults = <UploadResult>[];
+      chunkPrepared.clear();
+      chunkBytes = 0;
+      return null;
+    }
 
     for (var i = 0; i < files.length; i++) {
       if (isCancelled?.call() ?? false) {
-        onProgress?.call(i, total, '已取消');
+        onProgress?.call(done, total, '已取消');
         break;
       }
       final file = files[i];
-      onProgress?.call(i, total, '处理 ${file.path.split(Platform.pathSeparator).last}');
+      onProgress?.call(done, total, '处理 ${file.path.split(Platform.pathSeparator).last}');
       try {
         final prepared = await prepareImage(file, options);
         final autoCategory = classifyBySize(prepared.width, prepared.height);
@@ -93,7 +163,10 @@ class UploadService {
             width: prepared.width,
             height: prepared.height,
             ext: prepared.ext,
+            contentHash: prepared.contentHash,
           ));
+          done++;
+          onProgress?.call(done, total, '已处理 $done/$total');
           continue;
         }
 
@@ -112,22 +185,41 @@ class UploadService {
         } while (occupied.contains(repoPath));
         nextByDir[dir] = next;
 
-        batchShaSeen[prepared.originalBlobSha] = repoPath.substring(rootPrefix.length);
-        batchShaSeen[prepared.blobSha] = repoPath.substring(rootPrefix.length);
-        occupied.add(repoPath);
-        newFiles[repoPath] = prepared.bytes;
-        plannedRels.add(repoPath.substring(rootPrefix.length));
-        results.add(UploadResult(
+        final rel = repoPath.substring(rootPrefix.length);
+        final near = await _nearDuplicate(prepared, batchNear);
+        final notes = <String>[
+          if (prepared.notice.isNotEmpty) prepared.notice,
+          if (near != null) '可能与 $near 相似',
+        ];
+        final result = UploadResult(
           sourceName: prepared.sourceName,
           sourcePath: file.path,
           status: UploadStatus.ok,
-          rel: repoPath.substring(rootPrefix.length),
-          note: prepared.notice,
+          rel: rel,
+          note: notes.join('；'),
           size: prepared.size,
           width: prepared.width,
           height: prepared.height,
           ext: prepared.ext,
-        ));
+          contentHash: prepared.contentHash,
+        );
+        results.add(result);
+        chunkResults.add(result);
+        chunkPrepared[rel] = prepared;
+        newFiles[repoPath] = prepared.bytes;
+        chunkBytes += prepared.size;
+        batchShaSeen[prepared.originalBlobSha] = rel;
+        batchShaSeen[prepared.blobSha] = rel;
+        batchNear.add(MapEntry(rel, prepared.dhash));
+        occupied.add(repoPath);
+        done++;
+        onProgress?.call(done, total, '已处理 $done/$total');
+
+        if (chunkResults.length >= _maxChunkFiles ||
+            chunkBytes >= _maxChunkBytes) {
+          fatalError = await flushChunk();
+          if (fatalError != null) break;
+        }
       } catch (e) {
         results.add(UploadResult(
           sourceName: file.path.split(Platform.pathSeparator).last,
@@ -135,61 +227,77 @@ class UploadService {
           status: UploadStatus.failed,
           note: '$e',
         ));
+        done++;
+        onProgress?.call(done, total, '已处理 $done/$total');
       }
-      onProgress?.call(i + 1, total, '已处理 ${i + 1}/$total');
     }
 
-    final planned = results.where((r) => r.status == UploadStatus.ok).toList();
-    if (newFiles.isEmpty) return results;
+    if (fatalError != null) {
+      onProgress?.call(done, total, '提交失败，剩余未处理');
+      return results;
+    }
     if (isCancelled?.call() ?? false) {
       for (var i = 0; i < results.length; i++) {
         final r = results[i];
-        if (r.status == UploadStatus.ok) {
-          results[i] = UploadResult(
-            sourceName: r.sourceName,
-            sourcePath: r.sourcePath,
-            status: UploadStatus.failed,
-            rel: r.rel,
-            note: '已取消，未提交',
-            size: r.size,
-            width: r.width,
-            height: r.height,
-            ext: r.ext,
-          );
+        if (r.status == UploadStatus.ok && !committed.contains(r.rel)) {
+          results[i] = _failedFrom(r, '已取消，未提交');
         }
       }
-      onProgress?.call(total, total, '已取消（未提交）');
+      onProgress?.call(total, total, '已取消（已提交的保留）');
+      return results;
+    }
+    final tailError = await flushChunk();
+    if (tailError != null) {
+      onProgress?.call(done, total, '提交失败，剩余未处理');
       return results;
     }
 
-    onProgress?.call(total, total, '提交到 GitHub…');
-    final summary = 'Android 上传 ${newFiles.length} 张'
-        '${results.where((r) => r.status == UploadStatus.skipped).isNotEmpty ? '，跳过 ${results.where((r) => r.status == UploadStatus.skipped).length} 张重复' : ''}';
-    final message = options.message.trim().isEmpty
-        ? summary
-        : '$summary\n\n${options.message.trim()}';
-    try {
-      await github.commitChanges(message: message, newFiles: newFiles);
-    } catch (e) {
-      for (var i = 0; i < results.length; i++) {
-        final r = results[i];
-        if (r.status == UploadStatus.ok) {
-          results[i] = UploadResult(
-            sourceName: r.sourceName,
-            sourcePath: r.sourcePath,
-            status: UploadStatus.failed,
-            rel: r.rel,
-            note: '提交失败：$e',
-            size: r.size,
-            width: r.width,
-            height: r.height,
-            ext: r.ext,
-          );
-        }
-      }
-      return results;
-    }
-    onProgress?.call(total, total, '完成：${planned.length} 张已提交');
+    final ok = results.where((r) => r.status == UploadStatus.ok).length;
+    final skipped = results.where((r) => r.status == UploadStatus.skipped).length;
+    final failed = results.where((r) => r.status == UploadStatus.failed).length;
+    onProgress?.call(total, total, '完成：成功 $ok · 跳过 $skipped · 失败 $failed');
     return results;
+  }
+
+  UploadResult _failedFrom(UploadResult r, String note) => UploadResult(
+        sourceName: r.sourceName,
+        sourcePath: r.sourcePath,
+        status: UploadStatus.failed,
+        rel: r.rel,
+        note: note,
+        size: r.size,
+        width: r.width,
+        height: r.height,
+        ext: r.ext,
+        contentHash: r.contentHash,
+      );
+
+  /// 只与已有指纹缓存/本批次比较，不为了提醒去下载全库缩略图。
+  Future<String?> _nearDuplicate(
+    PreparedImage prepared,
+    List<MapEntry<String, List<int>>> batch,
+  ) async {
+    final store = fingerprints;
+    if (store == null) return null;
+    var best = 8;
+    String? bestRel;
+    final entries = await store.all();
+    for (final entry in entries.entries) {
+      if (entry.key == prepared.contentHash) continue;
+      final distance = dhashDistance(prepared.dhash, entry.value.dhash);
+      if (distance < best) {
+        best = distance;
+        bestRel = entry.value.rel;
+      }
+    }
+    for (final item in batch) {
+      final distance = dhashDistance(prepared.dhash, item.value);
+      if (distance < best) {
+        best = distance;
+        bestRel = item.key;
+      }
+    }
+    if (bestRel == null || best > 7) return null;
+    return bestRel;
   }
 }

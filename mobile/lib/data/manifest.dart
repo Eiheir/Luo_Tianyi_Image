@@ -15,6 +15,8 @@ class RemoteImage {
     this.thumb = '',
     this.large = '',
     this.animated = false,
+    this.pending = false,
+    this.pendingFromRel,
     this.repoPathOverride,
   });
 
@@ -27,6 +29,12 @@ class RemoteImage {
   final String thumb;
   final String large;
   final bool animated;
+
+  /// 本机乐观更新（等待 CDN manifest 重建）
+  final bool pending;
+
+  /// 乐观改名/移动前的路径，用于判断清单是否已经追上
+  final String? pendingFromRel;
   final String? repoPathOverride;
 
   String get repoPath => repoPathOverride ?? rel;
@@ -37,6 +45,17 @@ class RemoteImage {
   String get format => extOf(rel);
   String get dimensions => width > 0 && height > 0 ? '$width×$height' : '';
 
+  /// 本地收藏 / 最近浏览 / 指纹的稳定键：内容 hash 优先，改名移动不丢。
+  String get localKey {
+    final h = hash.trim();
+    return h.isEmpty || h == 'pending-cdn' ? 'rel:$rel' : h;
+  }
+
+  bool get hasContentHash {
+    final h = hash.trim();
+    return h.isNotEmpty && h != 'pending-cdn';
+  }
+
   RemoteImage copyWith({
     String? rel,
     int? size,
@@ -46,6 +65,8 @@ class RemoteImage {
     String? thumb,
     String? large,
     bool? animated,
+    bool? pending,
+    String? pendingFromRel,
     String? repoPathOverride,
   }) {
     return RemoteImage(
@@ -57,6 +78,8 @@ class RemoteImage {
       thumb: thumb ?? this.thumb,
       large: large ?? this.large,
       animated: animated ?? this.animated,
+      pending: pending ?? this.pending,
+      pendingFromRel: pendingFromRel ?? this.pendingFromRel,
       repoPathOverride: repoPathOverride ?? this.repoPathOverride,
     );
   }
@@ -113,11 +136,15 @@ class RemoteManifest {
     required this.generatedAt,
     required this.images,
     this.source = 'cdn',
+    this.stale = false,
   });
 
   final DateTime generatedAt;
   final List<RemoteImage> images;
   final String source;
+
+  /// 当前展示的是离线缓存 / 上次成功结果
+  final bool stale;
 
   factory RemoteManifest.fromJson(
     Map<String, dynamic> json, {
@@ -140,11 +167,17 @@ class RemoteManifest {
     );
   }
 
-  RemoteManifest copyWith({List<RemoteImage>? images, DateTime? generatedAt, String? source}) {
+  RemoteManifest copyWith({
+    List<RemoteImage>? images,
+    DateTime? generatedAt,
+    String? source,
+    bool? stale,
+  }) {
     return RemoteManifest(
       generatedAt: generatedAt ?? this.generatedAt,
       images: images ?? this.images,
       source: source ?? this.source,
+      stale: stale ?? this.stale,
     );
   }
 }

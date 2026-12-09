@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#66ccff" />
+  <title>作者 / 出处 / 描述标注 · 本地</title>
+  <link rel="icon" href="brand-icon.png?v=2" />
+  <script>
+    // 与管理器共用 lti.theme；未设置时跟随系统。脚本放在 CSS 前，避免首屏闪色。
+    (function () {
+      function themeOf() {
+        var saved = null;
+        try { saved = localStorage.getItem('lti.theme'); } catch (e) { /* 忽略 */ }
+        if (saved === 'dark' || saved === 'light') return saved;
+        return window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      var theme = themeOf();
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+      window.addEventListener('storage', function (e) {
+        if (e.key !== 'lti.theme') return;
+        var next = themeOf();
+        document.documentElement.dataset.theme = next;
+        document.documentElement.style.colorScheme = next;
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="attribution.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="top-left">
+      <a class="back" href="/" title="返回管理器">← 返回</a>
+      <span class="brand-sep" aria-hidden="true"></span>
+      <img class="brand-mark" src="brand-icon.png?v=2" alt="" />
+      <h1>作者 / 出处 / 描述标注</h1>
+      <span class="local-badge" title="数据保存在 manager/.local/metadata.json，已 gitignore">本地数据 · 不上传</span>
+    </div>
+    <div class="top-right">
+      <a class="btn small ghost" id="btnExport" href="/api/meta/export">导出 CSV</a>
+      <label class="btn small ghost" for="csvFile">导入 CSV</label>
+      <input type="file" id="csvFile" accept=".csv,text/csv" hidden />
+      <button class="btn small ghost" id="btnReload" type="button">刷新</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="stats" id="stats">
+      <div class="stat"><span class="stat-num" id="statTotal">—</span><span class="stat-label">总数</span></div>
+      <div class="stat ok"><span class="stat-num" id="statTagged">—</span><span class="stat-label">已知作者/出处</span></div>
+      <div class="stat part"><span class="stat-num" id="statPartial">—</span><span class="stat-label">部分信息</span></div>
+      <div class="stat empty"><span class="stat-num" id="statUntagged">—</span><span class="stat-label">未标注</span></div>
+      <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+      <p class="hint" id="coverageHint">正在加载…</p>
+    </section>
+
+    <section class="toolbar">
+      <input type="search" id="search" placeholder="搜索路径 / 作者 / 来源 / 描述…" autocomplete="off" />
+      <select id="statusFilter">
+        <option value="all">全部状态</option>
+        <option value="tagged">已知作者/出处</option>
+        <option value="partial">部分信息</option>
+        <option value="untagged">未标注</option>
+      </select>
+      <select id="categoryFilter">
+        <option value="all">全部分类</option>
+        <option value="heng">横图</option>
+        <option value="shu">竖图</option>
+        <option value="avatar">方形</option>
+        <option value="emoticon">表情包</option>
+        <option value="temporary">临时</option>
+      </select>
+      <label class="check"><input type="checkbox" id="onlyNoDescription" /> 只看无描述</label>
+      <span class="spacer"></span>
+      <span class="page-info" id="pageInfo"></span>
+      <select id="pageSize">
+        <option value="30">30 / 页</option>
+        <option value="60" selected>60 / 页</option>
+        <option value="120">120 / 页</option>
+      </select>
+    </section>
+
+    <section class="batch" id="batchBar" hidden>
+      <strong>已选 <span id="selectedCount">0</span> 张</strong>
+      <input id="batchAuthor" placeholder="作者（留空不改）" />
+      <input id="batchSource" placeholder="来源 / 出处（留空不改）" />
+      <input id="batchDescription" placeholder="描述（留空不改）" />
+      <label class="check"><input type="checkbox" id="batchOnlyEmpty" checked /> 只填充空字段</label>
+      <button class="btn primary" id="btnBatchApply" type="button">批量应用</button>
+      <button class="btn ghost" id="btnClearSelection" type="button">取消选择</button>
+    </section>
+
+    <section class="table-wrap">
+      <table id="table">
+        <thead>
+          <tr>
+            <th class="col-check"><input type="checkbox" id="selectAll" title="全选当前页" /></th>
+            <th class="col-thumb">预览</th>
+            <th class="col-path">路径</th>
+            <th class="col-desc">描述</th>
+            <th class="col-author">作者</th>
+            <th class="col-source">来源</th>
+            <th class="col-status">状态</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div class="empty-state" id="emptyState" hidden>没有匹配的图片</div>
+    </section>
+
+    <section class="pager">
+      <button class="btn ghost" id="btnPrev" type="button">上一页</button>
+      <span id="pagerText"></span>
+      <button class="btn ghost" id="btnNext" type="button">下一页</button>
+    </section>
+  </main>
+
+  <aside class="drawer" id="drawer" hidden aria-label="编辑标注">
+    <div class="drawer-head">
+      <strong id="drawerTitle">编辑标注</strong>
+      <button class="icon-btn" id="btnCloseDrawer" type="button" title="关闭">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="preview"><img id="drawerImg" alt="" /></div>
+      <div class="file-meta" id="drawerMeta"></div>
+      <label>描述
+        <textarea id="fDescription" rows="3" placeholder="例如：2025北京场演唱会月光石"></textarea>
+      </label>
+      <label>标题
+        <input id="fTitle" placeholder="作品标题（可选）" />
+      </label>
+      <div class="grid2">
+        <label>作者
+          <input id="fAuthor" placeholder="画师 / 原作者" />
+        </label>
+        <label>平台
+          <input id="fPlatform" placeholder="Pixiv / 微博 / X / 官方…" />
+        </label>
+      </div>
+      <label>作者主页
+        <input id="fAuthorUrl" placeholder="https://…" />
+      </label>
+      <label>来源 / 出处
+        <input id="fSource" placeholder="作品页、活动页或来源说明" />
+      </label>
+      <label>来源链接
+        <input id="fSourceUrl" placeholder="https://…" />
+      </label>
+      <label>版权 / 许可
+        <input id="fLicense" placeholder="例如：转载需署名 / All rights reserved" />
+      </label>
+      <label>备注（内部，可记录证据）
+        <textarea id="fNote" rows="2" placeholder="例如：内嵌元数据 byline=Meitu；或补录依据"></textarea>
+      </label>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn ghost" id="btnClearOne" type="button">清除标注</button>
+      <span class="spacer"></span>
+      <button class="btn ghost" id="btnPrevOne" type="button">← 上一张</button>
+      <button class="btn primary" id="btnSaveNext" type="button">保存并下一张 →</button>
+      <button class="btn primary" id="btnSave" type="button">保存</button>
+    </div>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="attribution.js"></script>
+</body>
+</html>

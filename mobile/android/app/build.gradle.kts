@@ -39,6 +39,11 @@ android {
     }
 }
 
+dependencies {
+    // FileProvider / NotificationCompat 直接用原生桥实现，不引入 Flutter 插件
+    implementation("androidx.core:core-ktx:1.15.0")
+}
+
 flutter {
     source = "../.."
 }

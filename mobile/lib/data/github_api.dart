@@ -222,6 +222,20 @@ class GithubApi {
 
   /// 提交一批变更：upserts 为 path→bytes（新内容）或 path→sha（复用已有 blob），deletes 为删除路径。
   /// 冲突（分支被更新）时自动重试 2 次。
+  /// 按 blob sha 读取原始字节（旋转/重编码时避免 raw CDN 缓存）。
+  Future<Uint8List> getBlobBytes(String sha) async {
+    final json = await _request(
+      'GET',
+      '$_repoBase/git/blobs/${Uri.encodeComponent(sha)}',
+    );
+    final content = json['content'] as String? ?? '';
+    final encoding = json['encoding'] as String? ?? 'base64';
+    if (encoding == 'base64') {
+      return base64Decode(content.replaceAll(RegExp(r'\s'), ''));
+    }
+    return Uint8List.fromList(utf8.encode(content));
+  }
+
   Future<GithubWriteResult> commitChanges({
     required String message,
     Map<String, Uint8List> newFiles = const {},

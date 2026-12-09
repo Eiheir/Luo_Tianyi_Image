@@ -42,6 +42,10 @@ async function processOne(cfg, index, tmpPath, originalName, opts) {
     const input = await fsp.readFile(tmpPath);
     if (!input || input.length === 0) throw new Error('文件内容为空');
 
+    // 在剥离 EXIF 之前抓取作者 / 版权 / 描述，作为标注的自动初值。
+    // 解析失败只返回空对象，不影响入库。
+    result.embedded = await converter.readEmbeddedMeta(input);
+
     // ---------- 2. 格式转换 / EXIF 方向转正（先行） ----------
     // 设计说明：转换必须在查重之前——指纹应基于"最终归档字节"。
     // 这样同一张原图转成 WebP 后视为新文件可正常入库（用户意图优先），
@@ -74,6 +78,7 @@ async function processOne(cfg, index, tmpPath, originalName, opts) {
     // dHash 与裁切指纹各自需要解码一次原图；两者互不依赖，并行执行可缩短单张
     // 上传的墙钟时间（服务端仍按批次串行，编号分配不受影响）。
     const md5 = dedup.md5Of(processed.buffer);
+    result.md5 = md5;
     const isWallpaper = ['heng', 'shu', 'avatar'].includes(category);
     const [dhash, cropData] = await Promise.all([
       dedup.dhashOf(processed.buffer).catch(() => ''), // 指纹失败不阻断上传

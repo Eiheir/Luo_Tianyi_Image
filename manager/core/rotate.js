@@ -74,7 +74,8 @@ async function rotateImages(cfg, index, rels, opts = {}) {
   for (const rel of list) {
     const result = {
       rel, ok: false, newRel: rel, skipped: false, moved: false,
-      w: 0, h: 0, category: '', notice: '', error: ''
+      w: 0, h: 0, category: '', notice: '', error: '',
+      oldMd5: (index.items[rel] || {}).md5 || '', newMd5: ''
     };
     try {
       if (typeof rel !== 'string' || !rel.trim()) throw new Error('非法路径参数');
@@ -156,6 +157,7 @@ async function rotateImages(cfg, index, rels, opts = {}) {
 
       // 旋转后的字节/尺寸都变了，重算全部指纹
       const md5 = dedup.md5Of(rotated.buffer);
+      result.newMd5 = md5;
       const [dhash, cropData] = await Promise.all([
         dedup.dhashOf(rotated.buffer).catch(() => ''),
         WALLPAPER_CATS.has(targetCat)

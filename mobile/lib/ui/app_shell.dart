@@ -1,17 +1,72 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/settings.dart';
+import '../data/url_import.dart';
+import '../platform/native_bridge.dart';
 import '../providers.dart';
 import 'library_page.dart';
 import 'settings_page.dart';
 import 'stats_page.dart';
 import 'upload_page.dart';
-class AppShell extends ConsumerWidget {
+
+class AppShell extends ConsumerStatefulWidget {
   const AppShell({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends ConsumerState<AppShell> {
+  StreamSubscription<List<SharedIncoming>>? _shareSub;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _initShares();
+    });
+  }
+
+  @override
+  void dispose() {
+    _shareSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _initShares() async {
+    _shareSub = NativeBridge.incomingShares().listen(
+      _handleIncoming,
+      onError: (_) {},
+    );
+    final initial = await NativeBridge.consumeInitialShare();
+    _handleIncoming(initial);
+  }
+
+  void _handleIncoming(List<SharedIncoming> items) {
+    if (items.isEmpty || !mounted) return;
+    final paths = <String>[];
+    final urls = <String>[];
+    for (final item in items) {
+      final path = item.path;
+      if (path != null && path.trim().isNotEmpty) paths.add(path);
+      final text = item.text;
+      if (text != null && text.trim().isNotEmpty) {
+        urls.addAll(extractUrls(text));
+      }
+    }
+    if (paths.isEmpty && urls.isEmpty) return;
+    ref.read(incomingShareProvider.notifier).state = IncomingShare(
+      imagePaths: paths,
+      urls: urls,
+    );
+    ref.read(tabIndexProvider.notifier).state = 1;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     if (settings.isLoading) {
       return const Scaffold(

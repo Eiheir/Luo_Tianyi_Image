@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/paths.dart';
 import '../core/settings.dart';
 import '../data/manifest.dart';
+import '../data/upload_prefs.dart';
 
 Future<void> showLinkSheet(
   BuildContext context,
@@ -30,6 +33,23 @@ class _LinkSheet extends StatefulWidget {
 class _LinkSheetState extends State<_LinkSheet> {
   String _format = 'txt';
   String _route = 'jsdelivr';
+  final _prefs = UploadPrefsStore();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefs();
+  }
+
+  Future<void> _loadPrefs() async {
+    final route = await _prefs.loadLinkRoute();
+    final format = await _prefs.loadLinkFormat();
+    if (!mounted) return;
+    setState(() {
+      _route = route;
+      _format = format;
+    });
+  }
 
   String _url(RemoteImage image) => linkFor(
         rel: image.rel,
@@ -66,6 +86,7 @@ class _LinkSheetState extends State<_LinkSheet> {
               children: [
                 Expanded(
                   child: DropdownButtonFormField<String>(
+                    key: ValueKey('link-fmt-$_format'),
                     initialValue: _format,
                     decoration: const InputDecoration(labelText: '格式'),
                     items: const [
@@ -74,12 +95,16 @@ class _LinkSheetState extends State<_LinkSheet> {
                       DropdownMenuItem(value: 'html', child: Text('HTML')),
                       DropdownMenuItem(value: 'bbcode', child: Text('BBCode')),
                     ],
-                    onChanged: (v) => setState(() => _format = v ?? 'txt'),
+                    onChanged: (v) {
+                      setState(() => _format = v ?? 'txt');
+                      unawaited(_prefs.saveLinkFormat(_format));
+                    },
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: DropdownButtonFormField<String>(
+                    key: ValueKey('link-route-$_route'),
                     initialValue: _route,
                     decoration: const InputDecoration(labelText: '线路'),
                     items: const [
@@ -90,7 +115,10 @@ class _LinkSheetState extends State<_LinkSheet> {
                       DropdownMenuItem(value: 'gcore', child: Text('Gcore')),
                       DropdownMenuItem(value: 'raw', child: Text('GitHub Raw')),
                     ],
-                    onChanged: (v) => setState(() => _route = v ?? 'jsdelivr'),
+                    onChanged: (v) {
+                      setState(() => _route = v ?? 'jsdelivr');
+                      unawaited(_prefs.saveLinkRoute(_route));
+                    },
                   ),
                 ),
               ],

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image/image.dart' as img;
 
+import '../core/dhash.dart';
 import '../core/paths.dart';
 
 class UploadOptions {
@@ -36,6 +37,7 @@ class PreparedImage {
     required this.width,
     required this.height,
     required this.animated,
+    required this.dhash,
     this.notice = '',
   });
 
@@ -48,9 +50,15 @@ class PreparedImage {
   final bool animated;
   final String notice;
 
+  /// 9×8 dHash（两个 32 位半区），用于相似提醒
+  final List<int> dhash;
+
   int get size => bytes.length;
   late final String originalBlobSha = _blobSha(originalBytes);
   late final String blobSha = _blobSha(bytes);
+
+  /// 与 CDN manifest 的 hash 字段一致：内容 sha1 前 8 位
+  late final String contentHash = sha1.convert(bytes).toString().substring(0, 8);
 }
 
 String _blobSha(Uint8List bytes) {
@@ -62,18 +70,20 @@ String _blobSha(Uint8List bytes) {
   return sha1.convert(all).toString();
 }
 
-/// 顶层函数，供 compute isolate 使用
-List<int> _decodeDims(Uint8List bytes) {
+/// 顶层函数，供 compute isolate 使用。
+/// 一次解码同时返回宽、高和 dHash，避免为查重再解码一遍。
+List<int> _decodeInfo(Uint8List bytes) {
   final image = img.decodeImage(bytes);
-  if (image == null) return const [0, 0];
-  return [image.width, image.height];
+  if (image == null) return const [0, 0, 0, 0];
+  final hash = dhashOfImage(image);
+  return [image.width, image.height, hash[0], hash[1]];
 }
 
-Future<List<int>> _dims(Uint8List bytes) async {
+Future<List<int>> _info(Uint8List bytes) async {
   try {
-    return await compute(_decodeDims, bytes);
+    return await compute(_decodeInfo, bytes);
   } catch (_) {
-    return const [0, 0];
+    return const [0, 0, 0, 0];
   }
 }
 
@@ -118,7 +128,8 @@ Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
 
   var bytes = original;
   var notice = '';
-  final origDims = await _dims(original);
+  final origInfo = await _info(original);
+  final origDims = [origInfo[0], origInfo[1]];
   final needsConvert = targetExt != sourceExt || options.stripMeta || sourceExt == 'heic' || sourceExt == 'heif';
   if (needsConvert && !animated) {
     final compressFormat = switch (targetExt) {
@@ -160,8 +171,9 @@ Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
     }
     targetExt = sourceExt;
   }
-  final dims = await _dims(bytes);
-  final rawDims = dims[0] > 0 ? dims : origDims;
+  // 未重编码时复用第一次解码结果，避免大图重复解码
+  final info = identical(bytes, original) ? origInfo : await _info(bytes);
+  final rawDims = info[0] > 0 ? info : origInfo;
   return PreparedImage(
     sourceName: file.path.split(Platform.pathSeparator).last,
     bytes: bytes,
@@ -170,6 +182,7 @@ Future<PreparedImage> prepareImage(File file, UploadOptions options) async {
     width: rawDims[0],
     height: rawDims[1],
     animated: animated,
+    dhash: [rawDims[2], rawDims[3]],
     notice: notice,
   );
 }

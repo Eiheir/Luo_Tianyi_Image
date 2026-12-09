@@ -305,4 +305,52 @@ function clampQuality(q) {
   return Math.max(30, Math.min(100, Math.round(n)));
 }
 
-module.exports = { processImage, rotateImage, detectFormat, TARGETS, clampQuality };
+let exifReader = null;
+
+/** 解码 EXIF 文本标签：部分标签是 UTF-16，部分带字符集前缀（UserComment） */
+function decodeExifText(value) {
+  if (value == null) return '';
+  if (Buffer.isBuffer(value)) {
+    let buf = value;
+    if (buf.length > 8) {
+      const head = buf.subarray(0, 8).toString('latin1').replace(/\0/g, '');
+      if (/^(ASCII|UNICODE|JIS|UTF-?8)$/i.test(head)) {
+        buf = buf.subarray(8);
+        if (/UNICODE/i.test(head)) return buf.toString('utf16le').replace(/\0/g, '').trim();
+      }
+    }
+    // 大量 0 字节通常是 UTF-16LE（如 XPAuthor）
+    let zeros = 0;
+    for (let i = 0; i < Math.min(buf.length, 64); i++) if (buf[i] === 0) zeros++;
+    const text = zeros > Math.min(buf.length, 64) / 3
+      ? buf.toString('utf16le')
+      : buf.toString('utf8');
+    return text.replace(/\0/g, '').trim();
+  }
+  return String(value).replace(/\0/g, '').trim();
+}
+
+/**
+ * 读取入库前图片内嵌的作者 / 版权 / 描述信息。
+ * 必须在 converter.processImage 剥离 EXIF 之前调用；解析失败返回空对象，不阻断上传。
+ */
+async function readEmbeddedMeta(buffer) {
+  try {
+    const meta = await sharp(buffer).metadata();
+    if (!meta.exif) return {};
+    if (!exifReader) exifReader = require('exif-reader');
+    const parsed = exifReader(meta.exif) || {};
+    const image = parsed.Image || {};
+    const exif = parsed.Exif || {};
+    return {
+      artist: decodeExifText(image.Artist) || decodeExifText(image.XPAuthor),
+      copyright: decodeExifText(image.Copyright),
+      title: decodeExifText(image.XPTitle) || decodeExifText(image.ObjectName),
+      description: decodeExifText(image.ImageDescription) || decodeExifText(exif.UserComment)
+    };
+  } catch (e) {
+    return {};
+  }
+}
+
+module.exports = { processImage, rotateImage, readEmbeddedMeta, detectFormat, TARGETS, clampQuality };

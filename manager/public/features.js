@@ -2,9 +2,7 @@
 (function () {
   'use strict';
 
-  const TAG_KEY = 'lti.tags';
   const COLL_KEY = 'lti.collections';
-  const ALT_KEY = 'lti.alts';
 
   function persist(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 忽略 */ }
@@ -18,51 +16,190 @@
     return Array.isArray(v) ? v : [];
   }
 
-  function saveTags() { persist(TAG_KEY, state.tags); }
   function saveCollections() { persist(COLL_KEY, state.collections); }
-  function saveAlts() { persist(ALT_KEY, state.alts); }
+
+  async function saveMetaPatch(rel, patch) {
+    await api('/api/meta', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [rel], patch })
+    });
+  }
 
   /* ---------------- 标签 ---------------- */
   const tagBtn = $('lbTag');
   if (tagBtn) {
-    tagBtn.addEventListener('click', () => {
+    tagBtn.addEventListener('click', async () => {
       const rel = state.lb.list[state.lb.pos];
       if (!rel) return;
       const current = tagsOf(rel).join(', ');
       const raw = window.prompt('标签（用逗号分隔，留空清除）', current);
       if (raw == null) return;
-      const tags = [...new Set(raw.split(/[,，]/).map((s) => s.trim()).filter(Boolean))].slice(0, 20);
-      if (tags.length) state.tags[rel] = tags;
-      else delete state.tags[rel];
-      saveTags();
-      if (state.tagFilter && !tagsOf(rel).includes(state.tagFilter)) applyFilters();
-      toast(tags.length ? `已保存标签：${tags.join('、')}` : '已清除标签', 'ok');
+      const tags = [...new Set(raw.split(/[,，]/).map((s) => s.trim()).filter(Boolean))].slice(0, 30);
+      try {
+        await saveMetaPatch(rel, { tags });
+        if (tags.length) state.tags[rel] = tags;
+        else delete state.tags[rel];
+        if (state.tagFilter && !tagsOf(rel).includes(state.tagFilter)) applyFilters();
+        toast(tags.length ? `已保存标签：${tags.join('、')}` : '已清除标签', 'ok');
+      } catch (e) {
+        toast(`保存标签失败：${e.message}`, 'err');
+      }
     });
   }
 
   /* ---------------- Alt 替代文本 ---------------- */
   const altBtn = $('lbAlt');
   if (altBtn) {
-    altBtn.addEventListener('click', () => {
+    altBtn.addEventListener('click', async () => {
       const rel = state.lb.list[state.lb.pos];
       if (!rel) return;
       const raw = window.prompt('Alt 替代文本（描述图片内容，参与搜索；留空清除）', state.alts[rel] || '');
       if (raw == null) return;
-      const alt = raw.replace(/\s+/g, ' ').trim().slice(0, 200);
-      if (alt) state.alts[rel] = alt;
-      else delete state.alts[rel];
-      saveAlts();
-      const lbImg = $('lbImg');
-      if (lbImg) lbImg.alt = alt || rel;
-      // 同步网格卡片的 alt，不重绘整个图库，避免滚动位置跳动
-      for (const cell of document.querySelectorAll('#libGrid .cell')) {
-        if (cell.dataset.rel !== rel) continue;
-        const img = cell.querySelector('.cell-img');
-        if (img) img.alt = alt || cell.dataset.name || rel;
-        break;
+      const alt = raw.replace(/\s+/g, ' ').trim().slice(0, 300);
+      try {
+        await saveMetaPatch(rel, { alt });
+        if (alt) state.alts[rel] = alt;
+        else delete state.alts[rel];
+        const lbImg = $('lbImg');
+        if (lbImg) lbImg.alt = alt || rel;
+        // 同步网格卡片的 alt，不重绘整个图库，避免滚动位置跳动
+        for (const cell of document.querySelectorAll('#libGrid .cell')) {
+          if (cell.dataset.rel !== rel) continue;
+          const img = cell.querySelector('.cell-img');
+          if (img) img.alt = alt || cell.dataset.name || rel;
+          break;
+        }
+        if (state.keyword) applyFilters(); // Alt 文本参与关键词搜索
+        toast(alt ? '已保存 Alt 文本' : '已清除 Alt 文本', 'ok');
+      } catch (e) {
+        toast(`保存 Alt 失败：${e.message}`, 'err');
       }
-      if (state.keyword) applyFilters(); // Alt 文本参与关键词搜索
-      toast(alt ? '已保存 Alt 文本' : '已清除 Alt 文本', 'ok');
+    });
+  }
+
+  /* ---------------- 标签管理 ---------------- */
+  let tagListData = [];
+
+  function renderTagList() {
+    const kw = ($('tagSearch').value || '').trim().toLowerCase();
+    const rows = tagListData.filter((x) => !kw || x.tag.toLowerCase().includes(kw));
+    $('tagSearchMeta').textContent = `${rows.length} / ${tagListData.length} 个标签`;
+    $('tagList').innerHTML = rows.length
+      ? rows.map((x) => `
+        <div class="tag-row" data-tag="${escapeHtml(x.tag)}">
+          <button class="tag-name" type="button" title="按此标签筛选"># ${escapeHtml(x.tag)}</button>
+          <span class="tag-count">${x.count} 张</span>
+          <span class="tag-actions">
+            <button class="btn small ghost" data-tag-act="rename" type="button">重命名</button>
+            <button class="btn small ghost danger" data-tag-act="delete" type="button">删除</button>
+          </span>
+        </div>`).join('')
+      : '<div class="tag-empty">还没有标签；在灯箱里按 # 按钮或选中图片后在这里添加</div>';
+  }
+
+  async function loadTagList() {
+    const r = await api('/api/meta/tags');
+    tagListData = r.items || [];
+    $('tagMeta').textContent = `共 ${tagListData.length} 个标签`;
+    renderTagList();
+  }
+
+  function updateTagSelCount() {
+    $('tagSelCount').textContent = String(selRels().length);
+  }
+
+  async function afterTagChange() {
+    await refreshLibrary();
+    await loadTagList();
+    updateTagSelCount();
+    updateFilterControls();
+    renderCatChips();
+    applyFilters();
+  }
+
+  async function renameTagAction(tag, to) {
+    const r = await api('/api/meta/tags/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: tag, to })
+    });
+    if (state.tagFilter === tag) state.tagFilter = to;
+    toast(to ? `已合并/重命名为「${to}」：${r.updated} 张` : `已删除标签「${tag}」：${r.updated} 张`, 'ok');
+    await afterTagChange();
+  }
+
+  async function openTagPanel() {
+    updateTagSelCount();
+    openModal('tagPanel');
+    try { await loadTagList(); }
+    catch (e) { toast(`读取标签失败：${e.message}`, 'err'); }
+  }
+
+  if ($('btnTagManager')) $('btnTagManager').addEventListener('click', openTagPanel);
+  if ($('tagSearch')) $('tagSearch').addEventListener('input', renderTagList);
+  if ($('tagList')) {
+    $('tagList').addEventListener('click', async (e) => {
+      const row = e.target.closest('.tag-row');
+      if (!row) return;
+      const tag = row.dataset.tag;
+      const nameBtn = e.target.closest('.tag-name');
+      if (nameBtn) {
+        state.tagFilter = tag;
+        closeModal('tagPanel');
+        updateFilterControls();
+        renderCatChips();
+        applyFilters();
+        window.scrollTo(0, 0);
+        return;
+      }
+      const act = e.target.closest('[data-tag-act]');
+      if (!act) return;
+      if (act.dataset.tagAct === 'rename') {
+        const raw = window.prompt('重命名标签（留空则删除该标签）', tag);
+        if (raw == null) return;
+        const to = raw.replace(/\s+/g, ' ').trim().slice(0, 40);
+        if (to === tag) return;
+        try { await renameTagAction(tag, to); }
+        catch (err) { toast(`操作失败：${err.message}`, 'err'); }
+      } else if (act.dataset.tagAct === 'delete') {
+        const ok = await confirmDialog({
+          title: '删除标签',
+          message: `删除标签「${tag}」？`,
+          detail: '只会移除这个标签，不影响图片、作者/出处和 Alt 文本。',
+          okText: '删除',
+          danger: true
+        });
+        if (!ok) return;
+        try { await renameTagAction(tag, ''); }
+        catch (err) { toast(`删除失败：${err.message}`, 'err'); }
+      }
+    });
+  }
+  const applyTag = async (kind) => {
+    const paths = selRels();
+    if (!paths.length) return toast('请先在图片库里选择图片', 'warn');
+    const raw = $('tagApplyInput').value.trim();
+    if (!raw) return toast('请输入标签', 'warn');
+    const tag = raw.replace(/\s+/g, ' ').slice(0, 40);
+    try {
+      const r = await api('/api/meta/tags/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, [kind === 'add' ? 'add' : 'remove']: [tag] })
+      });
+      $('tagApplyInput').value = '';
+      toast(`${kind === 'add' ? '已添加' : '已移除'}标签「${tag}」：${r.updated} 张`, 'ok');
+      await afterTagChange();
+    } catch (e) {
+      toast(`操作失败：${e.message}`, 'err');
+    }
+  };
+  if ($('btnTagAdd')) $('btnTagAdd').addEventListener('click', () => applyTag('add'));
+  if ($('btnTagRemove')) $('btnTagRemove').addEventListener('click', () => applyTag('remove'));
+  if ($('tagApplyInput')) {
+    $('tagApplyInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); applyTag('add'); }
     });
   }
 
@@ -91,7 +228,7 @@
     };
     return String(template).replace(/\{(stem|name|dir|category|index|total|width|height|date)\}/g,
       (m, key) => (map[key] != null ? map[key] : m))
-      .replace(/\s+/g, ' ').trim().slice(0, 200);
+      .replace(/\s+/g, ' ').trim().slice(0, 300);
   }
 
   function refreshAltAttrs(rels) {
@@ -158,7 +295,19 @@
     openModal('batchAltPanel');
   }
 
-  function applyBatchAlt() {
+  async function saveAltBatch(updates) {
+    for (let i = 0; i < updates.length; i += 200) {
+      await api('/api/meta/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: updates.slice(i, i + 200).map((u) => ({ rel: u.rel, patch: { alt: u.alt } }))
+        })
+      });
+    }
+  }
+
+  async function applyBatchAlt() {
     if (!batchAltRows.length) return;
     const same = $('batchAltSame').checked;
     const skipExisting = $('batchAltSkipExisting').checked;
@@ -169,56 +318,63 @@
     }
     try { localStorage.setItem(BATCH_ALT_TEMPLATE_KEY, template); } catch (e) { /* 忽略 */ }
 
-    let updated = 0;
     let skipped = 0;
     let empty = 0;
     let unchanged = 0;
-    const changed = [];
+    const updates = [];
     batchAltRows.forEach((row, i) => {
       if (skipExisting && state.alts[row.rel]) { skipped += 1; return; }
-      const text = same ? template.replace(/\s+/g, ' ').trim().slice(0, 200)
+      const text = same ? template.replace(/\s+/g, ' ').trim().slice(0, 300)
         : altTextFor(row, i, batchAltRows.length, template);
       if (!text) { empty += 1; return; }
       if (state.alts[row.rel] === text) { unchanged += 1; return; }
-      state.alts[row.rel] = text;
-      changed.push(row.rel);
-      updated += 1;
+      updates.push({ rel: row.rel, alt: text });
     });
-    if (!changed.length) {
+    if (!updates.length) {
       const reason = empty ? '模板生成了空描述，未写入' : '没有需要更新的图片';
       batchAltMsg(`${reason}${skipped ? `（跳过 ${skipped} 张已有描述）` : ''}。`, true);
       return;
     }
-    saveAlts();
-    refreshAltAttrs(changed);
-    if (state.keyword) applyFilters();
-    closeModal('batchAltPanel', true);
-    toast(`已更新 ${updated} 张描述${skipped ? `，跳过 ${skipped} 张已有描述` : ''}${empty ? `，${empty} 张生成空值未写入` : ''}`, 'ok');
+    const btn = $('btnBatchAltApply');
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    try {
+      await saveAltBatch(updates);
+      for (const u of updates) state.alts[u.rel] = u.alt;
+      refreshAltAttrs(updates.map((u) => u.rel));
+      if (state.keyword) applyFilters();
+      closeModal('batchAltPanel', true);
+      toast(`已更新 ${updates.length} 张描述${skipped ? `，跳过 ${skipped} 张已有描述` : ''}${empty ? `，${empty} 张生成空值未写入` : ''}`, 'ok');
+    } catch (e) {
+      batchAltMsg(`保存失败：${e.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 
   async function clearBatchAlt() {
-    const existing = batchAltRows.filter((r) => state.alts[r.rel]).length;
-    if (!existing) return toast('选中的图片都没有描述', 'warn');
+    const targets = batchAltRows.filter((r) => state.alts[r.rel]);
+    if (!targets.length) return toast('选中的图片都没有描述', 'warn');
     const ok = await confirmDialog({
       title: '清空所选描述',
-      message: `清除 ${existing} 张图片的描述？`,
-      detail: '只会清除本地保存的描述，不会修改图片文件或链接。',
+      message: `清除 ${targets.length} 张图片的描述？`,
+      detail: '只会清除标注记录，不会修改图片文件或链接。',
       okText: '清空描述',
       danger: true
     });
     if (!ok) return;
-    const changed = [];
-    for (const row of batchAltRows) {
-      if (state.alts[row.rel]) {
-        delete state.alts[row.rel];
-        changed.push(row.rel);
-      }
+    try {
+      await saveAltBatch(targets.map((r) => ({ rel: r.rel, alt: '' })));
+      for (const r of targets) delete state.alts[r.rel];
+      refreshAltAttrs(targets.map((r) => r.rel));
+      if (state.keyword) applyFilters();
+      closeModal('batchAltPanel', true);
+      toast(`已清空 ${targets.length} 张描述`, 'ok');
+    } catch (e) {
+      batchAltMsg(`保存失败：${e.message}`, true);
     }
-    saveAlts();
-    refreshAltAttrs(changed);
-    if (state.keyword) applyFilters();
-    closeModal('batchAltPanel', true);
-    toast(`已清空 ${changed.length} 张描述`, 'ok');
   }
 
   if ($('btnAltSel')) $('btnAltSel').addEventListener('click', openBatchAltModal);
@@ -255,7 +411,8 @@
       minWidth: state.minWidth,
       month: state.month,
       sort: state.sort,
-      tagFilter: state.tagFilter
+      tagFilter: state.tagFilter,
+      metaFilter: state.metaFilter
     };
   }
 
@@ -268,6 +425,9 @@
     if (f.minWidth) bits.push(`宽≥${f.minWidth}`);
     if (f.month) bits.push(f.month);
     if (f.tagFilter) bits.push(`标签:${f.tagFilter}`);
+    if (f.metaFilter === 'tagged') bits.push('已标注作者/出处');
+    if (f.metaFilter === 'partial') bits.push('有部分标注信息');
+    if (f.metaFilter === 'untagged') bits.push('完全未标注');
     if (!bits.length) return '全部图片';
     return bits.join(' · ');
   }
@@ -333,18 +493,29 @@
   }
 
   /* ---------------- 时间线 ---------------- */
-  function openTimeline() {
+  async function openTimeline() {
+    // 首次进入/图库还没加载时，先拉取列表，否则时间线会误显示“还没有图片”
+    if (!state.libAll.length) {
+      try { await refreshLibrary(); }
+      catch (e) { return toast(`图片库加载失败：${e.message}`, 'err'); }
+    }
+    // 按当前其他筛选统计（忽略已选月份），这样卡片数量与点击后的结果一致
+    let pool = state.libAll.filter((r) => rowMatchesFilters(r, { ignoreMonth: true }));
+    if (colorQueryActive()) {
+      pool = pool.filter((r) => rowMatchesColor(r));
+    }
     const groups = new Map();
-    for (const row of state.libAll) {
+    for (const row of pool) {
       const key = monthKeyOf(row.mtime);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(row);
     }
     const keys = [...groups.keys()].sort().reverse();
-    $('timelineMeta').textContent = `共 ${state.libAll.length} 张 · ${keys.length} 个月`;
+    $('timelineMeta').textContent =
+      `当前筛选 ${pool.length} 张 · ${keys.length} 个月 · 按文件修改时间分组`;
     const body = $('timelineBody');
     if (!keys.length) {
-      body.innerHTML = '<div class="empty">还没有图片</div>';
+      body.innerHTML = '<div class="empty">当前筛选下还没有图片</div>';
     } else {
       body.innerHTML = `<div class="timeline-grid">${keys.map((key) => {
         const rows = groups.get(key).slice().sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
@@ -362,6 +533,7 @@
         state.month = btn.dataset.month;
         state.pageLimit = PAGE_SIZE;
         applyFilters();
+        renderCatChips();
         closeModal('timelinePanel');
         syncUrlState('replace');
         window.scrollTo(0, 0);
@@ -371,76 +543,89 @@
   }
 
   const timelineBtn = $('btnTimeline');
-  if (timelineBtn) timelineBtn.addEventListener('click', openTimeline);
+  if (timelineBtn) timelineBtn.addEventListener('click', () => {
+    openTimeline().catch((e) => toast(e.message, 'err'));
+  });
 
-  /* ---------------- 单图找相似 ---------------- */
+  /* ---------------- 单图查重 ---------------- */
   const similarBtn = $('lbSimilar');
   if (similarBtn) {
-    similarBtn.addEventListener('click', async () => {
+    similarBtn.addEventListener('click', () => {
       const rel = state.lb.list[state.lb.pos];
-      if (!rel) return;
-      if (state.dupScanning) return toast('正在扫描，请稍候', 'warn');
-      openModal('dupPanel');
-      $('dupMeta').textContent = '正在查找与当前图片相似的内容…';
-      $('dupBody').innerHTML = `<div class="empty"><div class="skeleton" style="width:42px;height:42px;border-radius:50%"></div>
-        <div class="dup-wait">正在扫描图库指纹，首次可能需要几十秒…</div></div>`;
-      state.dupScanning = true;
-      try {
-        const r = await api('/api/duplicates/scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deep: true }),
-          timeoutMs: 10 * 60 * 1000
-        });
-        const all = [
-          ...r.exactGroups.map((g) => ({ g, label: '完全重复（字节级相同）', similar: false })),
-          ...r.similarGroups.map((g) => ({ g, label: '疑似相似（感知哈希）', similar: true }))
-        ];
-        const hit = all.find((x) => x.g.some((it) => it.rel === rel));
-        $('dupBody').innerHTML = '';
-        state.dupScanning = false;
-        if (!hit) {
-          $('dupMeta').textContent = '单图相似查找';
-          $('dupBody').innerHTML = '<div class="empty">没有找到与这张图重复或相似的图片</div>';
-          $('btnKeepOriginalAll').hidden = true;
-          return;
-        }
-        $('dupMeta').textContent = `单图相似查找 · ${hit.g.length} 张`;
-        renderDupGroups([hit.g], hit.label, hit.similar);
-        syncKeepAllVisibility();
-      } catch (e) {
-        state.dupScanning = false;
-        $('dupMeta').textContent = '';
-        $('dupBody').innerHTML = `<div class="empty">查找失败：${escapeHtml(e.message)}</div>`;
-      }
+      if (rel) scanDuplicatesFor(rel);
     });
   }
 
   /* ---------------- 图片对比 ---------------- */
   function openCompare(a, b) {
-    const url = (rel) => `/api/thumb?p=${encodeURIComponent(rel)}&w=1600`;
-    $('compareMeta').textContent = `${a.name || a.rel} ↔ ${b.name || b.rel}`;
-    $('compareBody').innerHTML = `
-      <div class="compare-stage" id="compareStage">
-        <img class="compare-left" src="${url(a.rel)}" alt="${escapeHtml(a.name || a.rel)}" />
-        <img class="compare-right" id="compareRight" src="${url(b.rel)}" alt="${escapeHtml(b.name || b.rel)}" />
-        <div class="compare-line" id="compareLine"></div>
-        <input class="compare-range" id="compareRange" type="range" min="0" max="100" value="50" aria-label="对比分割线位置" />
-      </div>
-      <div class="compare-labels">
-        <span><b>左：</b>${escapeHtml(a.rel)}</span>
-        <span><b>右：</b>${escapeHtml(b.rel)}</span>
-      </div>`;
-    const range = $('compareRange');
-    const right = $('compareRight');
-    const line = $('compareLine');
-    const update = () => {
-      const v = Number(range.value);
-      right.style.clipPath = `inset(0 0 0 ${v}%)`;
-      line.style.left = `${v}%`;
+    let pair = { left: a, right: b };
+
+    const render = () => {
+      const { left, right } = pair;
+      const url = (row) => `/api/thumb?p=${encodeURIComponent(row.rel)}&w=1600` +
+        (row.mtime ? `&v=${Math.round(row.mtime)}` : '');
+      $('compareMeta').textContent = `${left.name || left.rel} ↔ ${right.name || right.rel}`;
+      $('compareBody').innerHTML = `
+        <div class="compare-stage" id="compareStage">
+          <img class="compare-left" src="${url(left)}" alt="${escapeHtml(left.name || left.rel)}" />
+          <img class="compare-right" id="compareRight" src="${url(right)}" alt="${escapeHtml(right.name || right.rel)}" />
+          <div class="compare-line" id="compareLine"></div>
+        </div>
+        <div class="compare-control">
+          <span class="compare-hint">拖动图片或滑块对比</span>
+          <input class="compare-range" id="compareRange" type="range" min="0" max="100" value="50" aria-label="对比分割线位置" />
+          <span class="compare-percent" id="comparePercent">50%</span>
+          <button class="btn small ghost" id="btnCompareSwap" type="button" title="交换左右图片">
+            <svg class="icon sm" aria-hidden="true"><use href="#i-swap"></use></svg><span>交换左右</span>
+          </button>
+        </div>
+        <div class="compare-labels">
+          <span><b>左：</b>${escapeHtml(left.rel)}</span>
+          <span><b>右：</b>${escapeHtml(right.rel)}</span>
+        </div>`;
+      const stage = $('compareStage');
+      const range = $('compareRange');
+      const rightImg = $('compareRight');
+      const line = $('compareLine');
+      const percent = $('comparePercent');
+      const update = () => {
+        const v = Number(range.value);
+        rightImg.style.clipPath = `inset(0 0 0 ${v}%)`;
+        line.style.left = `${v}%`;
+        percent.textContent = `${Math.round(v)}%`;
+      };
+      const setFromX = (clientX) => {
+        const rect = stage.getBoundingClientRect();
+        const v = rect.width ? ((clientX - rect.left) / rect.width) * 100 : 50;
+        range.value = String(Math.max(0, Math.min(100, v)));
+        update();
+      };
+      let dragging = false;
+      stage.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        dragging = true;
+        try { stage.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件/旧浏览器 */ }
+        setFromX(e.clientX);
+      });
+      stage.addEventListener('pointermove', (e) => {
+        if (dragging) setFromX(e.clientX);
+      });
+      const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try { stage.releasePointerCapture(e.pointerId); } catch (err) { /* 已释放 */ }
+      };
+      stage.addEventListener('pointerup', endDrag);
+      stage.addEventListener('pointercancel', endDrag);
+      range.addEventListener('input', update);
+      $('btnCompareSwap').addEventListener('click', () => {
+        pair = { left: pair.right, right: pair.left };
+        render();
+      });
+      update();
     };
-    range.addEventListener('input', update);
-    update();
+
+    render();
     openModal('comparePanel');
   }
 
@@ -552,22 +737,163 @@
   }
 
   /* ---------------- URL / 文件夹导入 ---------------- */
+  const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+  /** 从一段文本里提取链接（支持一次粘贴多个，自动去掉结尾标点） */
+  function extractUrls(text) {
+    const out = [];
+    for (const m of String(text || '').matchAll(URL_RE)) {
+      const url = m[0].replace(/[),.;!?，。；！？）】》]+$/u, '');
+      if (url && !out.includes(url)) out.push(url);
+    }
+    return out;
+  }
+
+  function urlDisplayName(url, index) {
+    try {
+      const base = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+      if (base) return base;
+    } catch (e) { /* 用默认名 */ }
+    return `url-image-${index + 1}`;
+  }
+
+  /** 链接导入也放进上传队列：先显示「导入中」，完成后补上归档结果与缩略图 */
+  function addUrlQueueItem(url, index) {
+    const item = {
+      file: { name: urlDisplayName(url, index), size: 0 },
+      previewUrl: '',
+      remote: true,
+      importing: true,
+      sourceUrl: url,
+      done: false,
+      result: null
+    };
+    state.queue.push(item);
+    if (state.queueFilter !== 'all') {
+      state.queueFilter = 'all';
+      $('queueFilter').value = 'all';
+    }
+    renderQueue();
+    return item;
+  }
+
+  function finishUrlQueueItem(item, result) {
+    item.importing = false;
+    item.done = true;
+    const r = result || { status: 'failed', error: '导入没有返回结果' };
+    item.result = r;
+    if (r.originalName) item.file.name = r.originalName;
+    if (Number(r.size) > 0) item.file.size = Number(r.size);
+    const i = state.queue.indexOf(item);
+    if (i >= 0) renderQueueItem(i);
+    updateQueueSummary();
+    updateQueueActionState();
+  }
+
+  async function importUrls(urls, meta = null) {
+    const list = [...new Set(urls)];
+    if (!list.length) return toast('没有可导入的链接', 'warn');
+    if (list.length > 60) {
+      toast(`一次最多导入 60 个链接，已截取前 60 个`, 'warn');
+      list.length = 60;
+    }
+    const buttons = [$('btnImportUrl'), $('btnPasteImport')].filter(Boolean);
+    const labels = buttons.map((b) => b.textContent);
+    buttons.forEach((b) => { b.disabled = true; });
+    const status = $('importStatus');
+    const importedRels = [];
+    let ok = 0, dup = 0, fail = 0;
+    try {
+      for (let i = 0; i < list.length; i += 1) {
+        const url = list[i];
+        buttons.forEach((b) => {
+          b.textContent = list.length > 1 ? `导入中 ${i + 1}/${list.length}…` : '导入中…';
+        });
+        if (status) status.textContent = `正在下载并入库：${url}`;
+        const item = addUrlQueueItem(url, i);
+        try {
+          const r = await api('/api/import/url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(meta && meta.url ? { url, referer: meta.url } : { url }),
+            timeoutMs: 10 * 60 * 1000
+          });
+          const res = (r.results && r.results[0]) || { status: 'failed', error: '导入没有返回结果' };
+          finishUrlQueueItem(item, res);
+          if (res.status === 'ok' || res.status === 'duplicate') {
+            if (res.rel) importedRels.push(res.rel);
+          }
+          if (res.status === 'ok') ok += 1;
+          else if (res.status === 'duplicate') dup += 1;
+          else fail += 1;
+        } catch (e) {
+          finishUrlQueueItem(item, { status: 'failed', error: e.message });
+          fail += 1;
+        }
+      }
+      // 网页抓图：把来源页信息写回刚导入的图片（来源/平台覆盖图片直链，作者只补空）
+      if (meta && importedRels.length) {
+        const sourcePatch = {};
+        if (meta.title) sourcePatch.source = String(meta.title).slice(0, 500);
+        if (meta.url) sourcePatch.sourceUrl = String(meta.url).slice(0, 1000);
+        if (meta.site) sourcePatch.platform = String(meta.site).slice(0, 40);
+        try {
+          if (Object.keys(sourcePatch).length) {
+            await api('/api/meta/batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: importedRels.map((rel) => ({ rel, patch: sourcePatch }))
+              })
+            });
+          }
+          if (meta.author) {
+            await api('/api/meta/batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: importedRels.map((rel) => ({
+                  rel, patch: { author: String(meta.author).slice(0, 120) }, onlyEmpty: true
+                }))
+              })
+            });
+          }
+        } catch (e) {
+          toast(`来源信息写入失败：${e.message}`, 'warn');
+        }
+      }
+      const msg = `链接导入完成：成功 ${ok} · 重复 ${dup} · 失败 ${fail}`;
+      if (status) status.textContent = msg;
+      toast(msg, fail ? 'warn' : 'ok');
+      await refreshLibrary();
+      refreshGitStatus();
+    } finally {
+      buttons.forEach((b, k) => { b.disabled = false; b.textContent = labels[k]; });
+    }
+  }
+
   async function runImport(kind) {
-    const isUrl = kind === 'url';
-    const input = isUrl ? $('importUrl') : $('importFolder');
-    const btn = isUrl ? $('btnImportUrl') : $('btnImportFolder');
+    if (kind === 'url') {
+      const value = ($('importUrl') && $('importUrl').value || '').trim();
+      const urls = extractUrls(value);
+      if (!urls.length) return toast('请填写图片 URL（支持多个链接）', 'warn');
+      await importUrls(urls);
+      return;
+    }
+    const input = $('importFolder');
+    const btn = $('btnImportFolder');
     const value = (input && input.value || '').trim();
-    if (!value) return toast(isUrl ? '请填写图片 URL' : '请填写服务器文件夹路径', 'warn');
+    if (!value) return toast('请填写服务器文件夹路径', 'warn');
     const status = $('importStatus');
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = '导入中…';
-    if (status) status.textContent = isUrl ? '正在下载并入库…' : '正在扫描文件夹并入库…';
+    if (status) status.textContent = '正在扫描文件夹并入库…';
     try {
-      const r = await api(isUrl ? '/api/import/url' : '/api/import/folder', {
+      const r = await api('/api/import/folder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(isUrl ? { url: value } : { path: value }),
+        body: JSON.stringify({ path: value }),
         timeoutMs: 10 * 60 * 1000
       });
       const s = r.summary || {};
@@ -584,8 +910,228 @@
       btn.textContent = label;
     }
   }
+
   if ($('btnImportUrl')) $('btnImportUrl').addEventListener('click', () => runImport('url'));
+  if ($('btnPasteImport')) {
+    $('btnPasteImport').addEventListener('click', async () => {
+      let text = '';
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error('clipboard unavailable');
+        text = await navigator.clipboard.readText();
+      } catch (e) {
+        if ($('importUrl')) $('importUrl').focus();
+        return toast('无法读取剪贴板，请在输入框里按 Ctrl+V 后点「从 URL 导入」', 'warn');
+      }
+      const urls = extractUrls(text);
+      if (!urls.length) {
+        if ($('importUrl')) $('importUrl').focus();
+        return toast('剪贴板里没有找到图片链接', 'warn');
+      }
+      if ($('importUrl')) $('importUrl').value = urls[0];
+      if (urls.length > 1) toast(`识别到 ${urls.length} 个链接，将依次导入`, 'ok');
+      await importUrls(urls);
+    });
+  }
+  if ($('importUrl')) {
+    $('importUrl').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); runImport('url'); }
+    });
+  }
   if ($('btnImportFolder')) $('btnImportFolder').addEventListener('click', () => runImport('folder'));
+
+  // 拖入链接（而不是文件）→ 直接走 URL 导入
+  function isUrlDrag(e) {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    const types = [...(dt.types || [])];
+    if (types.includes('Files')) return false;
+    return types.includes('text/uri-list') || types.includes('text/plain');
+  }
+  window.addEventListener('dragover', (e) => {
+    if (!isUrlDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    $('dropOverlay').hidden = false;
+  });
+  window.addEventListener('drop', (e) => {
+    if (!isUrlDrag(e) || (e.dataTransfer.files && e.dataTransfer.files.length)) return;
+    const raw = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '';
+    const urls = extractUrls(raw);
+    if (!urls.length) return;
+    e.preventDefault();
+    $('dropOverlay').hidden = true;
+    activateView('upload');
+    if ($('importUrl')) $('importUrl').value = urls[0];
+    importUrls(urls);
+  });
+
+  /* ---------------- 网页抓图 ---------------- */
+  let pageImportData = null;
+
+  function renderPageCandidates() {
+    const grid = $('pageCandGrid');
+    const list = (pageImportData && pageImportData.images) || [];
+    if (!list.length) {
+      grid.innerHTML = '<div class="page-cand-empty">没有在页面里找到可导入的图片</div>';
+      $('btnPageImportGo').disabled = true;
+      return;
+    }
+    $('btnPageImportGo').disabled = false;
+    grid.innerHTML = list.map((img, i) => `
+      <label class="page-cand selected" data-i="${i}">
+        <input type="checkbox" checked />
+        <img loading="lazy" src="${escapeHtml(img.url)}" alt="" />
+        <span class="page-cand-meta" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}${img.w ? ` · ${img.w}×${img.h}` : ''}</span>
+      </label>`).join('');
+    grid.querySelectorAll('.page-cand input').forEach((input) => {
+      input.addEventListener('change', () => {
+        input.closest('.page-cand').classList.toggle('selected', input.checked);
+      });
+    });
+  }
+
+  async function openPageImport() {
+    const url = ($('pageUrl') && $('pageUrl').value || '').trim();
+    if (!url) return toast('请填写网页链接', 'warn');
+    pageImportData = null;
+    $('pageImportMeta').textContent = '抓取中…';
+    $('pageImportInfo').textContent = '';
+    $('pageCandGrid').innerHTML = '<div class="page-cand-empty">正在抓取页面里的图片…</div>';
+    $('btnPageImportGo').disabled = true;
+    openModal('pageImportPanel');
+    try {
+      const r = await api('/api/import/page', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+        timeoutMs: 60000
+      });
+      pageImportData = r;
+      const p = r.page || {};
+      $('pageImportMeta').textContent = `${(r.images || []).length} 张候选`;
+      $('pageImportInfo').innerHTML =
+        `<div><b>${escapeHtml(p.title || '（无标题）')}</b></div>` +
+        `<div>${escapeHtml(p.site || '')}${p.author ? ` · 作者：${escapeHtml(p.author)}` : ''}</div>` +
+        `<div>${escapeHtml(p.url || url)}</div>`;
+      renderPageCandidates();
+    } catch (e) {
+      $('pageImportMeta').textContent = '';
+      $('pageCandGrid').innerHTML = `<div class="page-cand-empty">抓取失败：${escapeHtml(e.message)}</div>`;
+      $('btnPageImportGo').disabled = true;
+      toast(`抓取失败：${e.message}`, 'err');
+    }
+  }
+
+  if ($('btnImportPage')) $('btnImportPage').addEventListener('click', openPageImport);
+  if ($('pageUrl')) {
+    $('pageUrl').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); openPageImport(); }
+    });
+  }
+  if ($('btnPageSelectAll')) {
+    $('btnPageSelectAll').addEventListener('click', () => {
+      $('pageCandGrid').querySelectorAll('.page-cand input').forEach((i) => {
+        i.checked = true; i.closest('.page-cand').classList.add('selected');
+      });
+    });
+  }
+  if ($('btnPageSelectNone')) {
+    $('btnPageSelectNone').addEventListener('click', () => {
+      $('pageCandGrid').querySelectorAll('.page-cand input').forEach((i) => {
+        i.checked = false; i.closest('.page-cand').classList.remove('selected');
+      });
+    });
+  }
+  if ($('btnPageImportGo')) {
+    $('btnPageImportGo').addEventListener('click', async () => {
+      if (!pageImportData) return;
+      const urls = [...$('pageCandGrid').querySelectorAll('.page-cand')]
+        .filter((el) => el.querySelector('input').checked)
+        .map((el) => pageImportData.images[Number(el.dataset.i)])
+        .filter(Boolean)
+        .map((img) => img.url);
+      if (!urls.length) return toast('请先勾选要导入的图片', 'warn');
+      closeModal('pageImportPanel');
+      await importUrls(urls, pageImportData.page);
+    });
+  }
+
+  /* ---------------- 监听文件夹 ---------------- */
+  const WATCH_KEY = 'lti.watchFolder';
+  let watchPoll = null;
+  let watchLastImported = -1;
+
+  function renderWatchStatus(s) {
+    const btn = $('btnWatchToggle');
+    const status = $('watchStatus');
+    if (!btn || !status) return;
+    btn.textContent = s.running ? '停止监听' : '开始监听';
+    btn.classList.toggle('danger', !!s.running);
+    if (s.running) {
+      const err = s.error ? ` · 最近错误：${s.error}` : '';
+      status.textContent = `监听中：${s.dir} · 已自动导入 ${s.imported} 张${err}`;
+      if ($('watchFolder')) $('watchFolder').disabled = true;
+    } else {
+      status.textContent = s.dir ? `已停止：${s.dir}` : '';
+      if ($('watchFolder')) $('watchFolder').disabled = false;
+    }
+  }
+
+  async function refreshWatchStatus() {
+    let s;
+    try { s = await api('/api/watch'); }
+    catch (e) { return; }
+    if (s.running && watchLastImported >= 0 && s.imported > watchLastImported) {
+      toast(`监听文件夹已自动导入 ${s.imported - watchLastImported} 张`, 'ok');
+      refreshLibrary();
+    }
+    if (s.running) watchLastImported = s.imported;
+    else watchLastImported = -1;
+    renderWatchStatus(s);
+    if (s.running && !watchPoll) {
+      watchPoll = setInterval(refreshWatchStatus, 8000);
+    } else if (!s.running && watchPoll) {
+      clearInterval(watchPoll);
+      watchPoll = null;
+    }
+  }
+
+  if ($('btnWatchToggle')) {
+    $('btnWatchToggle').addEventListener('click', async () => {
+      const btn = $('btnWatchToggle');
+      const label = btn.textContent;
+      btn.disabled = true;
+      try {
+        const current = await api('/api/watch');
+        if (current.running) {
+          await api('/api/watch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          toast('已停止监听文件夹', 'ok');
+        } else {
+          const dir = ($('watchFolder') && $('watchFolder').value || '').trim();
+          if (!dir) return toast('请填写要监听的文件夹路径', 'warn');
+          const r = await api('/api/watch/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: dir })
+          });
+          try { localStorage.setItem(WATCH_KEY, r.dir || dir); } catch (e) { /* 忽略 */ }
+          toast(`已开始监听（忽略现有 ${r.seeded || 0} 个文件，只导入之后新增的图片）`, 'ok');
+        }
+        await refreshWatchStatus();
+      } catch (e) {
+        toast(`操作失败：${e.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('watchFolder')) {
+    try {
+      const saved = localStorage.getItem(WATCH_KEY);
+      if (saved) $('watchFolder').value = saved;
+    } catch (e) { /* 忽略 */ }
+    refreshWatchStatus();
+  }
 
   /* ---------------- 图床配置档案 ---------------- */
   async function refreshProfiles() {
@@ -645,4 +1191,261 @@
       } catch (e) { toast(`切换档案失败：${e.message}`, 'err'); }
     });
   }
+  /* ---------------- 作者 / 出处标注 ---------------- */
+  const META_KEYS = ['author', 'authorUrl', 'source', 'platform', 'license', 'title', 'description', 'note'];
+  let metaRows = [];
+
+  function metaRowOf(rel) {
+    return state.libAll.find((r) => r.rel === rel)
+      || (state.lb.rows && state.lb.rows.get(rel))
+      || null;
+  }
+
+  function metaInputOf(key) {
+    return $('meta' + key.charAt(0).toUpperCase() + key.slice(1));
+  }
+
+  function commonMetaValue(rows, key) {
+    const values = new Set(rows.map((r) => String(r[key] || '').trim()));
+    return values.size === 1 ? [...values][0] : '';
+  }
+
+  function metaCoverageText() {
+    const total = state.libAll.length;
+    const tagged = state.libAll.filter((r) => r.status === 'tagged').length;
+    const partial = state.libAll.filter((r) => r.status === 'partial').length;
+    const untagged = Math.max(0, total - tagged - partial);
+    const pct = total ? Math.round((tagged / total) * 100) : 0;
+    return `全库：已标注 ${tagged} / ${total}（${pct}%）· 部分信息 ${partial} · 完全未标注 ${untagged}`;
+  }
+
+  function renderMetaTarget() {
+    const box = $('metaTarget');
+    if (!box) return;
+    if (!metaRows.length) { box.innerHTML = ''; return; }
+    if (metaRows.length === 1) {
+      const row = metaRows[0];
+      const stateText = row.status === 'tagged' ? '已标注' : row.status === 'partial' ? '有部分信息' : '未标注作者 / 出处';
+      box.innerHTML = `
+        <img src="/api/thumb?p=${encodeURIComponent(row.rel)}&w=160&v=${Math.round(row.mtime || 0)}" alt="" />
+        <div class="meta-target-copy">
+          <div class="meta-target-name">${escapeHtml(row.name || row.rel)}</div>
+          <div class="meta-target-path">${escapeHtml(row.rel)}</div>
+          <div class="meta-target-state ${row.status === 'tagged' ? 'ok' : ''}">${stateText}</div>
+        </div>`;
+      return;
+    }
+    const sample = metaRows.slice(0, 6).map((row) =>
+      `<img src="/api/thumb?p=${encodeURIComponent(row.rel)}&w=96&v=${Math.round(row.mtime || 0)}" alt="" title="${escapeHtml(row.rel)}" />`
+    ).join('');
+    box.innerHTML = `
+      <div class="meta-target-thumbs">${sample}${metaRows.length > 6 ? `<span class="meta-target-more">+${metaRows.length - 6}</span>` : ''}</div>
+      <div class="meta-target-copy">
+        <div class="meta-target-name">批量标注 ${metaRows.length} 张</div>
+        <div class="meta-target-path">留空的字段不会修改；勾选下方选项可只填补空白。</div>
+      </div>`;
+  }
+
+  function renderMetaProvenance() {
+    const box = $('metaProvenance');
+    if (!box) return;
+    const row = metaRows.length === 1 ? metaRows[0] : null;
+    if (!row || (!row.originalName && !row.sourceUrl)) { box.hidden = true; return; }
+    box.hidden = false;
+    const bits = [];
+    if (row.originalName) bits.push(`原始文件名：${escapeHtml(row.originalName)}`);
+    if (row.sourceUrl) bits.push(`原始链接：${escapeHtml(row.sourceUrl)}`);
+    box.innerHTML = bits.map((t) => `<div>${t}</div>`).join('');
+  }
+
+  function openMetaPanel(rows, scope) {
+    const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.rel);
+    if (!list.length) return toast('没有可标注的图片', 'warn');
+    metaRows = list;
+    const single = list.length === 1;
+    $('metaScope').textContent = scope || (single ? '单张' : `批量 ${list.length} 张`);
+    $('metaCoverage').textContent = metaCoverageText();
+    for (const key of META_KEYS) {
+      const input = metaInputOf(key);
+      if (input) input.value = single ? (list[0][key] || '') : commonMetaValue(list, key);
+    }
+    $('metaOnlyEmpty').checked = true;
+    const onlyEmptyRow = document.querySelector('.meta-only-empty');
+    if (onlyEmptyRow) onlyEmptyRow.hidden = single;
+    $('metaMsg').hidden = true;
+    renderMetaTarget();
+    renderMetaProvenance();
+    openModal('metaPanel');
+  }
+
+  function metaMsg(text, isError) {
+    const box = $('metaMsg');
+    if (!box) return;
+    box.hidden = !text;
+    box.className = `form-msg${isError ? ' err' : ''}`;
+    box.textContent = text || '';
+  }
+
+  function mergeMetaItems(items) {
+    const byRel = new Map((items || []).map((item) => [item.rel, item]));
+    const targets = new Set([...state.libAll, ...(state.lb.rows ? state.lb.rows.values() : [])]);
+    for (const row of targets) {
+      const item = byRel.get(row.rel);
+      if (!item) continue;
+      for (const key of [...META_KEYS, 'tagged', 'status', 'updatedAt', 'lastPath', 'md5']) delete row[key];
+      Object.assign(row, item);
+    }
+  }
+
+  async function saveMeta() {
+    if (!metaRows.length) return;
+    const single = metaRows.length === 1;
+    const patch = {};
+    for (const key of META_KEYS) {
+      const input = metaInputOf(key);
+      if (!input) continue;
+      const value = input.value.trim();
+      if (single || value) patch[key] = value;
+    }
+    if (!single && !Object.keys(patch).length) {
+      return metaMsg('请至少填写一个字段；如需清除，请使用“清空标注”。', true);
+    }
+    const btn = $('btnMetaSave');
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    try {
+      const r = await api('/api/meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          paths: metaRows.map((row) => row.rel),
+          patch,
+          onlyEmpty: !single && $('metaOnlyEmpty').checked
+        })
+      });
+      mergeMetaItems(r.items);
+      applyFilters();
+      if (!$('lightbox').hidden) renderLightbox();
+      closeModal('metaPanel', true);
+      toast(`已保存 ${r.updated} 张的作者/出处${r.skipped ? `（${r.skipped} 张无需修改）` : ''}`, 'ok');
+    } catch (e) {
+      metaMsg(`保存失败：${e.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
+  async function clearMeta() {
+    if (!metaRows.length) return;
+    const ok = await confirmDialog({
+      title: '清空标注',
+      message: `清除这 ${metaRows.length} 张图片的作者、出处、许可与备注？`,
+      detail: '只删除本地标注记录，不会修改图片文件；无法自动恢复。',
+      okText: '清空标注',
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      const r = await api('/api/meta/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: metaRows.map((row) => row.rel) })
+      });
+      for (const row of metaRows) {
+        for (const key of [...META_KEYS, 'tagged', 'status', 'updatedAt', 'lastPath']) delete row[key];
+        row.tagged = false;
+        row.status = 'empty';
+      }
+      applyFilters();
+      if (!$('lightbox').hidden) renderLightbox();
+      closeModal('metaPanel', true);
+      toast(`已清空 ${r.cleared} 张标注`, 'ok');
+    } catch (e) { toast(`清空失败：${e.message}`, 'err'); }
+  }
+
+  async function exportMetaCsv() {
+    try {
+      const headers = {};
+      const token = getToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/meta/export', { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `gallery-metadata-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+      toast('已导出标注 CSV，可在 Excel 中补录后导入', 'ok');
+    } catch (e) { toast(`导出失败：${e.message}`, 'err'); }
+  }
+
+  async function importMetaCsv(file) {
+    if (!file) return;
+    try {
+      const csv = await file.text();
+      const r = await api('/api/meta/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ csv }),
+        timeoutMs: 120000
+      });
+      await refreshLibrary();
+      closeModal('metaPanel', true);
+      toast(
+        `CSV 导入完成：更新 ${r.updated} 张` +
+        `${r.unmatched ? ` · 未匹配 ${r.unmatched}` : ''}${r.cleared ? ` · 清除 ${r.cleared}` : ''}`,
+        r.unmatched ? 'warn' : 'ok'
+      );
+    } catch (e) { toast(`导入失败：${e.message}`, 'err'); }
+  }
+
+  if ($('btnMeta')) {
+    $('btnMeta').addEventListener('click', () => {
+      const selected = selRels();
+      const rows = selected.length
+        ? selected.map((rel) => metaRowOf(rel)).filter(Boolean)
+        : state.lib.slice();
+      openMetaPanel(rows, selected.length ? `已选 ${rows.length} 张` : `当前筛选 ${rows.length} 张`);
+    });
+  }
+  if ($('btnMetaSel')) {
+    $('btnMetaSel').addEventListener('click', () => {
+      const rows = selRels().map((rel) => metaRowOf(rel)).filter(Boolean);
+      openMetaPanel(rows, `已选 ${rows.length} 张`);
+    });
+  }
+  if ($('lbMetaBtn')) {
+    $('lbMetaBtn').addEventListener('click', () => {
+      const rel = state.lb.list[state.lb.pos];
+      const row = rel && metaRowOf(rel);
+      if (row) openMetaPanel([row], '当前图片');
+    });
+  }
+  if ($('btnMetaSave')) $('btnMetaSave').addEventListener('click', () => saveMeta());
+  if ($('btnMetaClear')) $('btnMetaClear').addEventListener('click', () => clearMeta().catch((e) => toast(e.message, 'err')));
+  if ($('btnMetaExport')) $('btnMetaExport').addEventListener('click', () => exportMetaCsv());
+  if ($('btnMetaImport')) $('btnMetaImport').addEventListener('click', () => $('metaCsvInput').click());
+  if ($('metaCsvInput')) {
+    $('metaCsvInput').addEventListener('change', () => {
+      const file = $('metaCsvInput').files && $('metaCsvInput').files[0];
+      $('metaCsvInput').value = '';
+      if (file) importMetaCsv(file);
+    });
+  }
+  // 灯箱内按 M 打开当前图的标注面板（输入框聚焦时不拦截）
+  document.addEventListener('keydown', (e) => {
+    if ($('lightbox').hidden || ($('metaPanel') && !$('metaPanel').hidden)) return;
+    if (e.key !== 'm' && e.key !== 'M') return;
+    if (isTypingTarget(e.target)) return;
+    e.preventDefault();
+    const rel = state.lb.list[state.lb.pos];
+    const row = rel && metaRowOf(rel);
+    if (row) openMetaPanel([row], '当前图片');
+  });
+
 })();

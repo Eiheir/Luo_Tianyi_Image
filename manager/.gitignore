@@ -2,6 +2,7 @@
 node_modules/
 .cache/
 .trash/
+.local/
 dist/
 .test-tmp/
 *.log

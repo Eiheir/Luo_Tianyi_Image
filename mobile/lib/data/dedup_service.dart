@@ -1,14 +1,27 @@
 import 'package:flutter/foundation.dart';
-import 'package:image/image.dart' as img;
 
+import '../core/dhash.dart';
 import '../core/settings.dart';
 import 'cdn_api.dart';
+import 'fingerprint_store.dart';
 import 'manifest.dart';
 
 class DupGroup {
   const DupGroup({required this.kind, required this.images});
   final String kind; // exact / similar
   final List<RemoteImage> images;
+}
+
+class SimilarMatch {
+  const SimilarMatch({
+    required this.image,
+    required this.distance,
+    this.exact = false,
+  });
+
+  final RemoteImage image;
+  final int distance;
+  final bool exact;
 }
 
 class DedupProgress {
@@ -18,60 +31,49 @@ class DedupProgress {
   final String label;
 }
 
-List<int> _dhashBytes(Uint8List bytes) {
-  final image = img.decodeImage(bytes);
-  if (image == null) return const [0, 0];
-  final small = img.copyResize(
-    image,
-    width: 9,
-    height: 8,
-    interpolation: img.Interpolation.average,
-  );
-  var hi = 0;
-  var lo = 0;
-  var bit = 0;
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      final a = small.getPixel(x, y).luminance;
-      final b = small.getPixel(x + 1, y).luminance;
-      final one = a > b ? 1 : 0;
-      if (bit < 32) {
-        hi = (hi << 1) | one;
-      } else {
-        lo = (lo << 1) | one;
-      }
-      bit++;
-    }
-  }
-  return [hi & 0xFFFFFFFF, lo & 0xFFFFFFFF];
-}
-
-int _pop32(int v) {
-  var x = v & 0xFFFFFFFF;
-  x = x - ((x >> 1) & 0x55555555);
-  x = (x & 0x33333333) + ((x >> 2) & 0x33333333);
-  x = (x + (x >> 4)) & 0x0F0F0F0F;
-  return (x * 0x01010101) & 0xFFFFFFFF;
-}
-
-int _distance(List<int> a, List<int> b) => _pop32(a[0] ^ b[0]) + _pop32(a[1] ^ b[1]);
-
 class DedupService {
-  DedupService({required this.settings, required this.cdn});
+  DedupService({
+    required this.settings,
+    required this.cdn,
+    FingerprintStore? fingerprints,
+  }) : fingerprints = fingerprints ?? FingerprintStore();
+
   final AppSettings settings;
   final CdnApi cdn;
+  final FingerprintStore fingerprints;
 
   /// 精确重复：CDN 清单的 hash 来自源文件内容，同内容图片 hash 相同
   List<DupGroup> exactGroups(List<RemoteImage> images) {
     final map = <String, List<RemoteImage>>{};
     for (final i in images) {
-      if (i.hash.isEmpty || i.hash == 'pending-cdn') continue;
+      if (!i.hasContentHash) continue;
       map.putIfAbsent(i.hash, () => []).add(i);
     }
     return map.values
         .where((g) => g.length > 1)
         .map((g) => DupGroup(kind: 'exact', images: g))
         .toList();
+  }
+
+  Future<List<int>?> _dhashOf(
+    RemoteImage image, {
+    bool persist = true,
+  }) async {
+    final key = image.hash.trim();
+    if (key.isNotEmpty && key != 'pending-cdn') {
+      final cached = await fingerprints.get(key);
+      if (cached != null) return cached.dhash;
+    }
+    try {
+      final bytes = await cdn.fetchBytes(image.thumbUrl(settings.cdnBase));
+      final hash = await compute(dhashOfBytes, bytes);
+      if (persist && key.isNotEmpty && key != 'pending-cdn') {
+        await fingerprints.setMemory(key, hash, image.rel);
+      }
+      return hash;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<List<DupGroup>> similarGroups(
@@ -94,19 +96,14 @@ class DedupService {
         }
         final idx = cursor++;
         if (idx >= candidates.length) return;
-        final image = candidates[idx];
-        try {
-          final bytes = await cdn.fetchBytes(image.thumbUrl(settings.cdnBase));
-          hashes[idx] = await compute(_dhashBytes, bytes);
-        } catch (_) {
-          hashes[idx] = null;
-        }
+        hashes[idx] = await _dhashOf(candidates[idx]);
         done++;
         onProgress?.call(DedupProgress(done, candidates.length, '计算指纹'));
       }
     }
 
     await Future.wait(List.generate(workers, (_) => worker()));
+    await fingerprints.flush();
     if (cancelled || (isCancelled?.call() ?? false)) return const [];
 
     final parent = List<int>.generate(candidates.length, (i) => i);
@@ -132,7 +129,7 @@ class DedupService {
       for (var j = i + 1; j < candidates.length; j++) {
         final hj = hashes[j];
         if (hj == null) continue;
-        if (_distance(hi, hj) <= threshold) union(i, j);
+        if (dhashDistance(hi, hj) <= threshold) union(i, j);
         pairs++;
         if (pairs - lastReport > 20000) {
           lastReport = pairs;
@@ -154,6 +151,71 @@ class DedupService {
         .map((g) => DupGroup(kind: 'similar', images: g))
         .toList()
       ..sort((a, b) => b.images.length.compareTo(a.images.length));
+  }
+
+  /// 单图找相似：默认只看同分类（表情包同主题），减少下载量。
+  Future<List<SimilarMatch>> findSimilar(
+    RemoteImage target,
+    List<RemoteImage> pool, {
+    int threshold = 7,
+    bool sameCategoryOnly = true,
+    void Function(DedupProgress)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final targetHash = await _dhashOf(target, persist: true);
+    if (targetHash == null) {
+      throw CdnException('无法读取目标图片指纹');
+    }
+    final candidates = pool.where((i) {
+      if (i.rel == target.rel) return false;
+      if (i.thumb.isEmpty && i.large.isEmpty) return false;
+      if (!sameCategoryOnly) return true;
+      if (i.category != target.category) return false;
+      if (target.category == 'emoticon' && i.theme != target.theme) return false;
+      return true;
+    }).toList();
+
+    final out = <SimilarMatch>[];
+    var done = 0;
+    var cursor = 0;
+    var cancelled = false;
+    const workers = 4;
+
+    Future<void> worker() async {
+      while (true) {
+        if (isCancelled?.call() ?? false) {
+          cancelled = true;
+          return;
+        }
+        final idx = cursor++;
+        if (idx >= candidates.length) return;
+        final image = candidates[idx];
+        final hash = await _dhashOf(image);
+        if (hash != null) {
+          final distance = dhashDistance(targetHash, hash);
+          final exact = target.hasContentHash && image.hasContentHash && image.hash == target.hash;
+          if (exact || distance <= threshold) {
+            out.add(SimilarMatch(
+              image: image,
+              distance: exact ? 0 : distance,
+              exact: exact,
+            ));
+          }
+        }
+        done++;
+        onProgress?.call(DedupProgress(done, candidates.length, '比对相似图片'));
+      }
+    }
+
+    await Future.wait(List.generate(workers, (_) => worker()));
+    await fingerprints.flush();
+    if (cancelled || (isCancelled?.call() ?? false)) return const [];
+    out.sort((a, b) {
+      if (a.exact != b.exact) return a.exact ? -1 : 1;
+      final d = a.distance.compareTo(b.distance);
+      return d != 0 ? d : a.image.rel.compareTo(b.image.rel);
+    });
+    return out;
   }
 }
 

@@ -71,6 +71,9 @@
       <button class="tab" id="tab-stats" data-view="stats" type="button" role="tab" aria-selected="false" aria-controls="view-stats" tabindex="-1">统计</button>
     </nav>
     <div class="topbar-right">
+      <a class="btn small ghost topbar-meta-link" href="/attribution.html" target="_blank" rel="noopener" title="本地作者 / 出处 / 描述标注（数据不上传）">
+        <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>标注</span>
+      </a>
       <button class="icon-btn" id="btnSpeed" type="button" title="镜像测速：测试各线路延迟并自动选择最快" aria-label="镜像测速">
         <svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg>
       </button>
@@ -132,16 +135,30 @@
             <div class="import-grid">
               <label class="opt">
                 <span class="opt-label">图片 URL</span>
-                <input type="url" id="importUrl" placeholder="https://example.com/image.jpg" />
+                <input type="url" id="importUrl" placeholder="https://example.com/image.jpg（也可一次粘贴多个链接）" />
               </label>
-              <button class="btn small primary" id="btnImportUrl" type="button">从 URL 导入</button>
+              <div class="import-actions">
+                <button class="btn small ghost" id="btnPasteImport" type="button" title="读取剪贴板里的图片链接并导入，可一次粘贴多个">粘贴并导入</button>
+                <button class="btn small primary" id="btnImportUrl" type="button">从 URL 导入</button>
+              </div>
               <label class="opt">
                 <span class="opt-label">服务器文件夹绝对路径</span>
                 <input type="text" id="importFolder" placeholder="D:\\待导入\\2026-12" />
               </label>
               <button class="btn small" id="btnImportFolder" type="button">扫描并导入</button>
+              <label class="opt">
+                <span class="opt-label">网页链接（抓取页面中的图片）</span>
+                <input type="url" id="pageUrl" placeholder="https://…（小红书 / 微博 / Pixiv 等）" />
+              </label>
+              <button class="btn small ghost" id="btnImportPage" type="button" title="抓取网页里的候选图片，勾选后导入并自动填写来源">抓取网页图片</button>
+              <label class="opt">
+                <span class="opt-label">监听文件夹（新文件自动导入）</span>
+                <input type="text" id="watchFolder" placeholder="D:\\下载（只导入开始监听后新增的图片）" />
+              </label>
+              <button class="btn small ghost" id="btnWatchToggle" type="button">开始监听</button>
             </div>
             <div class="muted" id="importStatus" style="font-size:11.5px;margin-top:6px"></div>
+            <div class="muted" id="watchStatus" style="font-size:11.5px;margin-top:4px"></div>
           </div>
 
           <div class="card options">
@@ -275,59 +292,137 @@
                 <option value="timeDesc">时间降序（最新优先）</option>
                 <option value="sizeDesc">体积降序（大图优先）</option>
               </select>
-              <select id="sizeFilter" class="mini-select" aria-label="按占用空间筛选">
-                <option value="0">全部大小</option>
-                <option value="1048576">≥ 1 MB</option>
-                <option value="5242880">≥ 5 MB</option>
-                <option value="10485760">≥ 10 MB</option>
-              </select>
-              <select id="widthFilter" class="mini-select" aria-label="按像素宽度筛选">
-                <option value="0">全部宽度</option>
-                <option value="1920">≥ 1920 px</option>
-                <option value="2560">≥ 2560 px</option>
-                <option value="3840">≥ 3840 px</option>
-              </select>
-              <select id="colorFilter" class="mini-select" aria-label="按主色调筛选" title="按图片整体主色调筛选；首次使用会分析缩略图">
-                <option value="">全部颜色</option>
-                <option value="red">红色</option>
-                <option value="orange">橙色</option>
-                <option value="yellow">黄色</option>
-                <option value="green">绿色</option>
-                <option value="cyan">青色</option>
-                <option value="blue">蓝色</option>
-                <option value="purple">紫色</option>
-                <option value="pink">粉色</option>
-                <option value="mono">黑白灰</option>
-              </select>
-              <button class="btn small ghost" id="btnClearFilters" type="button" hidden>
-                <svg class="icon sm" aria-hidden="true"><use href="#i-close"></use></svg><span>清除筛选</span>
-              </button>
+              <details class="toolbar-menu" id="filterMenu">
+                <summary class="btn small ghost toolbar-menu-btn" id="filterMenuBtn" title="按大小、宽度、颜色或标注状态筛选">
+                  <svg class="icon sm" aria-hidden="true"><use href="#i-filter"></use></svg>
+                  <span>筛选</span>
+                  <span class="menu-badge" id="filterCount" hidden>0</span>
+                  <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
+                </summary>
+                <div class="menu-pop filter-pop">
+                  <div class="filter-grid">
+                    <label class="mini-field">
+                      <span>大小</span>
+                      <select id="sizeFilter" class="mini-select" aria-label="按占用空间筛选">
+                        <option value="0">全部大小</option>
+                        <option value="1048576">≥ 1 MB</option>
+                        <option value="5242880">≥ 5 MB</option>
+                        <option value="10485760">≥ 10 MB</option>
+                      </select>
+                    </label>
+                    <label class="mini-field">
+                      <span>宽度</span>
+                      <select id="widthFilter" class="mini-select" aria-label="按像素宽度筛选">
+                        <option value="0">全部宽度</option>
+                        <option value="1920">≥ 1920 px</option>
+                        <option value="2560">≥ 2560 px</option>
+                        <option value="3840">≥ 3840 px</option>
+                      </select>
+                    </label>
+                    <label class="mini-field">
+                      <span>主色</span>
+                      <select id="colorFilter" class="mini-select" aria-label="按主色调筛选" title="按图片整体主色调筛选；首次使用会分析缩略图">
+                        <option value="">全部颜色</option>
+                        <option value="red">红色</option>
+                        <option value="orange">橙色</option>
+                        <option value="yellow">黄色</option>
+                        <option value="green">绿色</option>
+                        <option value="cyan">青色</option>
+                        <option value="blue">蓝色</option>
+                        <option value="purple">紫色</option>
+                        <option value="pink">粉色</option>
+                        <option value="mono">黑白灰</option>
+                      </select>
+                    </label>
+                    <label class="mini-field">
+                      <span>标注</span>
+                      <select id="metaFilter" class="mini-select" aria-label="按作者/出处标注筛选" title="按标注完整度筛选">
+                        <option value="">全部标注</option>
+                        <option value="tagged">已标注作者/出处</option>
+                        <option value="partial">有部分信息</option>
+                        <option value="untagged">完全未标注</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="menu-foot">
+                    <span class="menu-hint">可组合多个条件</span>
+                    <button class="btn small ghost" id="btnColorCombo" type="button" title="按多个颜色组合筛选（同时满足 / 任一 / 排除）">多色组合…</button>
+                    <button class="btn small ghost" id="btnClearFilters" type="button" hidden>
+                      <svg class="icon sm" aria-hidden="true"><use href="#i-close"></use></svg><span>清除筛选</span>
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
             <div class="toolbar-row toolbar-actions">
-              <button class="btn small ghost" id="btnDupScan" type="button">
+              <button class="btn small ghost" id="btnDupScan" type="button" title="扫描全库或当前筛选的重复 / 相似图片">
                 <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg><span>查重扫描</span>
               </button>
-              <button class="btn small ghost" id="btnOrganize" type="button" title="编号规整 / 主题改名">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-settings"></use></svg><span>整理…</span>
-              </button>
               <button class="btn small ghost" id="btnQuickRenumber" type="button" title="一键规整编号：当前目录；未选目录时规整全部目录">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg><span>一键规整</span>
+                <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg><span>整理序号</span>
               </button>
-              <button class="btn small ghost" id="btnOrder" type="button" title="手动调整图片顺序">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-move"></use></svg><span>顺序…</span>
-              </button>
-              <button class="btn small ghost" id="btnTrash" type="button">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-trash"></use></svg><span>回收站</span>
-              </button>
-              <button class="btn small ghost" id="btnLinkCheck" type="button" title="检测选中图片的 CDN / Raw 链接是否可访问；未选择时检测当前筛选">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>链接体检</span>
-              </button>
-              <button class="btn small ghost" id="btnTimeline" type="button" title="按月份浏览时间线">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-clock"></use></svg><span>时间线</span>
-              </button>
-              <button class="btn small ghost" id="btnCollections" type="button" title="保存或应用常用筛选方案">
-                <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>筛选方案</span>
-              </button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <details class="toolbar-menu" id="organizeMenu">
+                <summary class="btn small ghost toolbar-menu-btn" title="整理目录、手动排序与回收站">
+                  <svg class="icon sm" aria-hidden="true"><use href="#i-settings"></use></svg>
+                  <span>整理</span>
+                  <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
+                </summary>
+                <div class="menu-pop">
+                  <button class="menu-item" id="btnOrganize" type="button" title="编号规整 / 主题改名">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-settings"></use></svg><span>整理目录…</span>
+                  </button>
+                  <button class="menu-item" id="btnOrder" type="button" title="手动调整图片顺序">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-move"></use></svg><span>手动排序…</span>
+                  </button>
+                  <span class="menu-sep" aria-hidden="true"></span>
+                  <button class="menu-item" id="btnTrash" type="button">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-trash"></use></svg><span>回收站</span>
+                  </button>
+                </div>
+              </details>
+              <details class="toolbar-menu" id="metaMenu">
+                <summary class="btn small ghost toolbar-menu-btn" title="作者、出处与标注工作台">
+                  <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg>
+                  <span>标注</span>
+                  <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
+                </summary>
+                <div class="menu-pop">
+                  <button class="menu-item" id="btnMeta" type="button" title="作者与出处标注：未选择时作用于当前筛选结果">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>批量作者/出处…</span>
+                  </button>
+                  <button class="menu-item" id="btnTagManager" type="button" title="查看/重命名/合并标签，给选中图片批量加标签">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-filter"></use></svg><span>标签管理…</span>
+                  </button>
+                  <button class="menu-item" id="btnMaintenance" type="button" title="索引 / 缓存 / 回收站 / 元数据备份与恢复">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-settings"></use></svg><span>维护中心…</span>
+                  </button>
+                  <button class="menu-item" id="btnRandomApi" type="button" title="查看每个目录独立的随机图 API 地址">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg><span>随机图 API…</span>
+                  </button>
+                  <a class="menu-item" id="btnAttribution" href="/attribution.html" target="_blank" rel="noopener" title="打开独立的标注工作台（适合大批量逐张补录）">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>标注工作台</span>
+                  </a>
+                </div>
+              </details>
+              <details class="toolbar-menu" id="toolsMenu">
+                <summary class="btn small ghost toolbar-menu-btn" title="链接体检、时间线与筛选方案">
+                  <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg>
+                  <span>工具</span>
+                  <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
+                </summary>
+                <div class="menu-pop">
+                  <button class="menu-item" id="btnLinkCheck" type="button" title="检测选中图片的 CDN / Raw 链接是否可访问；未选择时检测当前筛选">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>链接体检</span>
+                  </button>
+                  <button class="menu-item" id="btnTimeline" type="button" title="按月份浏览时间线">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-clock"></use></svg><span>时间线</span>
+                  </button>
+                  <button class="menu-item" id="btnCollections" type="button" title="保存或应用常用筛选方案">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>筛选方案</span>
+                  </button>
+                </div>
+              </details>
               <span class="flex-sp"></span>
               <span class="toolbar-sep" aria-hidden="true"></span>
               <span class="toolbar-view-group">
@@ -382,8 +477,14 @@
         <button class="btn small" id="btnCompareSel" type="button" title="选择两张图片进行滑动对比">
           <svg class="icon sm" aria-hidden="true"><use href="#i-eye"></use></svg><span>对比</span>
         </button>
+        <button class="btn small" id="btnShareSel" type="button" title="把选中图片导出为 Markdown / HTML，或生成独立分享页">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>分享</span>
+        </button>
         <button class="btn small" id="btnAltSel" type="button" title="批量填写图片描述（Alt），支持模板">
           <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>描述</span>
+        </button>
+        <button class="btn small" id="btnMetaSel" type="button" title="批量填写作者 / 出处 / 许可">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>作者/出处</span>
         </button>
         <span class="bulk-divider"></span>
         <button class="btn small" id="btnRotateSel" type="button" title="修正图片物理方向；方向变化时可自动归到正确分类">
@@ -515,6 +616,272 @@
         <span class="flex-sp"></span>
         <button class="btn ghost" data-close="batchAltPanel" type="button">取消</button>
         <button class="btn primary" id="btnBatchAltApply" type="button">应用描述</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：作者 / 出处标注 ============ -->
+  <div class="modal" id="metaPanel" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="metaTitle">
+      <div class="modal-head">
+        <h3 id="metaTitle">作者与出处 <span class="muted" id="metaScope"></span></h3>
+        <button class="icon-btn" data-close="metaPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-target" id="metaTarget"></div>
+        <div class="meta-coverage" id="metaCoverage"></div>
+        <div class="opt-grid">
+          <label class="opt">
+            <span class="opt-label">作者 / 画师</span>
+            <input type="text" id="metaAuthor" maxlength="120" placeholder="例如：某画师名" />
+          </label>
+          <label class="opt">
+            <span class="opt-label">作者主页（可选）</span>
+            <input type="text" id="metaAuthorUrl" maxlength="500" placeholder="https://…" />
+          </label>
+          <label class="opt">
+            <span class="opt-label">平台</span>
+            <input type="text" id="metaPlatform" maxlength="40" placeholder="pixiv / twitter / weibo / 本地" />
+          </label>
+          <label class="opt">
+            <span class="opt-label">作品名 / 标题（可选）</span>
+            <input type="text" id="metaTitle" maxlength="200" placeholder="可选" />
+          </label>
+          <label class="opt full">
+            <span class="opt-label">作品描述（可选）</span>
+            <textarea id="metaDescription" rows="2" maxlength="500" placeholder="可选，例如角色 / 活动 / 作品说明"></textarea>
+          </label>
+          <label class="opt">
+            <span class="opt-label">许可 / 版权说明</span>
+            <input type="text" id="metaLicense" maxlength="200" placeholder="例如：转载需署名 / 禁止商用" />
+          </label>
+          <label class="opt full">
+            <span class="opt-label">来源 / 出处（作品页 URL 或平台说明）</span>
+            <input type="text" id="metaSource" maxlength="500" placeholder="https://… 或“朋友分享”" />
+          </label>
+          <label class="opt full">
+            <span class="opt-label">备注（仅保存在本地，不会公开）</span>
+            <textarea id="metaNote" rows="2" maxlength="1000" placeholder="可选"></textarea>
+          </label>
+        </div>
+        <label class="opt-check meta-only-empty">
+          <input type="checkbox" id="metaOnlyEmpty" checked />
+          <span>批量时只填充空白字段（不覆盖已有作者/来源）</span>
+        </label>
+        <div class="meta-provenance" id="metaProvenance" hidden></div>
+        <div class="muted meta-publish-note">
+          作者 / 作者主页 / 来源 / 来源链接 / 平台 会随 Git 同步公开到 <code>LTYpicture/attribution.json</code>；
+          标题、描述、许可、备注仍只保存在本地。
+        </div>
+        <div class="form-msg" id="metaMsg" hidden></div>
+        <input type="file" id="metaCsvInput" accept=".csv,text/csv" hidden />
+      </div>
+      <div class="modal-foot meta-foot">
+        <button class="btn small ghost" id="btnMetaExport" type="button" title="导出全部图片的标注表，可在 Excel 中补录后导入">导出 CSV</button>
+        <button class="btn small ghost" id="btnMetaImport" type="button" title="导入 CSV：按 md5 或路径匹配">导入 CSV</button>
+        <button class="btn small ghost danger" id="btnMetaClear" type="button">清空标注</button>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="metaPanel" type="button">取消</button>
+        <button class="btn primary" id="btnMetaSave" type="button">保存标注</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：标签管理 ============ -->
+  <div class="modal" id="tagPanel" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tagTitle">
+      <div class="modal-head">
+        <h3 id="tagTitle">标签管理 <span class="muted" id="tagMeta"></span></h3>
+        <button class="icon-btn" data-close="tagPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="tag-apply-row">
+          <span>给选中图片（<b id="tagSelCount">0</b> 张）</span>
+          <input type="text" id="tagApplyInput" maxlength="40" placeholder="输入标签后点添加/移除" />
+          <button class="btn small" id="btnTagAdd" type="button">添加</button>
+          <button class="btn small ghost" id="btnTagRemove" type="button">移除</button>
+        </div>
+        <div class="tag-search-row">
+          <input type="search" id="tagSearch" placeholder="搜索标签…" />
+          <span class="muted" id="tagSearchMeta"></span>
+        </div>
+        <div class="tag-list" id="tagList"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted tag-foot-hint">点击标签名可直接筛选；重命名到已有标签会合并</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="tagPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：多颜色组合筛选 ============ -->
+  <div class="modal" id="colorPanel" hidden>
+    <div class="modal-card narrow" role="dialog" aria-modal="true" aria-labelledby="colorTitle">
+      <div class="modal-head">
+        <h3 id="colorTitle">多色组合筛选</h3>
+        <button class="icon-btn" data-close="colorPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="color-section-title">包含颜色（可多选）</div>
+        <div class="color-chip-grid" id="colorIncludeGrid"></div>
+        <div class="color-mode-row">
+          <span>匹配方式</span>
+          <label class="opt-check inline"><input type="radio" name="colorMode" value="any" checked /><span>任一颜色</span></label>
+          <label class="opt-check inline"><input type="radio" name="colorMode" value="all" /><span>同时满足</span></label>
+        </div>
+        <div class="color-section-title">排除颜色</div>
+        <div class="color-chip-grid" id="colorExcludeGrid"></div>
+        <p class="muted color-combo-note">表情包不参与颜色分类；黑白灰只匹配纯灰白黑图片。排除颜色优先于包含颜色。</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn small ghost" id="btnColorClear" type="button">清空</button>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="colorPanel" type="button">取消</button>
+        <button class="btn primary" id="btnColorApply" type="button">应用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：分享 / 导出 ============ -->
+  <div class="modal" id="sharePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="shareTitleLabel">
+      <div class="modal-head">
+        <h3 id="shareTitleLabel">分享 / 导出 <span class="muted" id="shareMeta"></span></h3>
+        <button class="icon-btn" data-close="sharePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="share-controls">
+          <label class="opt">
+            <span class="opt-label">代码格式</span>
+            <select id="shareFormat">
+              <option value="markdown">Markdown 图片</option>
+              <option value="html">HTML img 标签</option>
+              <option value="bbcode">BBCode</option>
+              <option value="txt">纯链接列表</option>
+            </select>
+          </label>
+          <label class="opt">
+            <span class="opt-label">分享页标题</span>
+            <input type="text" id="sharePageTitle" maxlength="80" placeholder="洛佬の美图" />
+          </label>
+        </div>
+        <textarea id="shareText" class="share-text" readonly aria-label="导出预览"></textarea>
+        <p class="muted share-note" id="shareNote"></p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" id="btnShareCopy" type="button">复制文本</button>
+        <button class="btn ghost" id="btnShareDownload" type="button">下载文本</button>
+        <span class="flex-sp"></span>
+        <button class="btn primary" id="btnSharePage" type="button" title="生成带灯箱的独立 HTML 分享页">生成分享页</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：网页抓图 ============ -->
+  <div class="modal" id="pageImportPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="pageImportTitle">
+      <div class="modal-head">
+        <h3 id="pageImportTitle">网页抓图 <span class="muted" id="pageImportMeta"></span></h3>
+        <button class="icon-btn" data-close="pageImportPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="page-import-info" id="pageImportInfo"></div>
+        <div class="page-cand-grid" id="pageCandGrid"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn small ghost" id="btnPageSelectAll" type="button">全选</button>
+        <button class="btn small ghost" id="btnPageSelectNone" type="button">全不选</button>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="pageImportPanel" type="button">取消</button>
+        <button class="btn primary" id="btnPageImportGo" type="button">导入所选</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：维护中心 ============ -->
+  <div class="modal" id="maintenancePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="maintenanceTitle">
+      <div class="modal-head">
+        <h3 id="maintenanceTitle">维护中心</h3>
+        <button class="icon-btn" data-close="maintenancePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="maint-grid" id="maintGrid"></div>
+        <div class="maint-actions">
+          <button class="btn small" id="btnMaintReindex" type="button">重建索引</button>
+          <button class="btn small ghost" id="btnMaintThumbs" type="button" title="删除超过 30 天的缩略图缓存，按需自动重建">清理缩略图缓存</button>
+          <button class="btn small ghost danger" id="btnMaintTrash" type="button">清空回收站</button>
+          <button class="btn small ghost" id="btnMaintPublish" type="button">重建公开标注</button>
+        </div>
+        <h4 class="maint-subtitle">元数据备份</h4>
+        <div class="maint-backups" id="maintBackups"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="maintHint"></span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="maintenancePanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：以图搜源 ============ -->
+  <div class="modal" id="sourcePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="sourceTitle">
+      <div class="modal-head">
+        <h3 id="sourceTitle">以图搜源 <span class="muted" id="sourceMeta"></span></h3>
+        <button class="icon-btn" data-close="sourcePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="muted source-note">会把当前图片上传到 iqdb.org 检索（仅在你点击后发生）；结果来自公开图库，仅供参考。</p>
+        <div class="source-results" id="sourceResults"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="sourceHint"></span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="sourcePanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：随机图 API ============ -->
+  <div class="modal" id="randomApiPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="randomApiTitle">
+      <div class="modal-head">
+        <h3 id="randomApiTitle">随机图 API <span class="muted" id="randomApiMeta"></span></h3>
+        <button class="icon-btn" data-close="randomApiPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="muted random-api-note">
+          每个目录都有独立接口，父目录会自动包含子目录。可叠加
+          <code>?color=blue&amp;tag=xxx&amp;format=png&amp;redirect=1</code>；
+          公网部署后把地址里的 <code>127.0.0.1:3210</code> 换成你的域名即可。
+        </p>
+        <div class="random-api-search">
+          <input type="search" id="randomApiSearch" placeholder="搜索目录…" />
+        </div>
+        <div class="random-api-list" id="randomApiList"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="randomApiHint"></span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="randomApiPanel" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -1052,6 +1419,8 @@
   <div class="ctx-menu" id="cellMenu" hidden role="menu">
     <button type="button" role="menuitem" data-act="copy">复制链接</button>
     <button type="button" role="menuitem" data-act="preview">查看大图</button>
+    <button type="button" role="menuitem" data-act="dup" title="只扫描这一张图片的完全重复与疑似相似项">查重这张…</button>
+    <button type="button" role="menuitem" data-act="source" title="把图片上传到 IQDB 检索作者 / 出处">以图搜源…</button>
     <button type="button" role="menuitem" data-act="download">下载原图</button>
     <button type="button" role="menuitem" data-act="rotate">旋转…</button>
     <button type="button" role="menuitem" data-act="swap">交换顺序…</button>
@@ -1082,9 +1451,10 @@
       <button class="lb-btn" id="lbDownload" type="button" title="下载原图" aria-label="下载原图"><svg class="icon"><use href="#i-download"></use></svg></button>
       <button class="lb-btn" id="lbOpen" type="button" title="在新标签打开原图" aria-label="在新标签打开原图"><svg class="icon"><use href="#i-external"></use></svg></button>
       <button class="lb-btn" id="lbInfoBtn" type="button" title="图片信息（I）" aria-label="图片信息"><svg class="icon"><use href="#i-info"></use></svg></button>
-      <button class="lb-btn" id="lbSimilar" type="button" title="查找相似图片" aria-label="查找相似图片"><svg class="icon"><use href="#i-search"></use></svg></button>
+      <button class="lb-btn" id="lbSimilar" type="button" title="单图查重：完全重复 + 疑似相似" aria-label="单图查重"><svg class="icon"><use href="#i-search"></use></svg></button>
       <button class="lb-btn" id="lbTag" type="button" title="编辑标签" aria-label="编辑标签">#</button>
       <button class="lb-btn" id="lbAlt" type="button" title="编辑 Alt 替代文本" aria-label="编辑 Alt 替代文本">Alt</button>
+      <button class="lb-btn" id="lbMetaBtn" type="button" title="编辑作者 / 出处（M）" aria-label="编辑作者与出处">©</button>
       <button class="lb-btn" id="lbSlideshow" type="button" title="幻灯片播放" aria-label="幻灯片播放"><svg class="icon"><use href="#i-eye"></use></svg></button>
       <button class="lb-btn" id="lbClose" type="button" title="关闭（Esc）" aria-label="关闭预览"><svg class="icon"><use href="#i-close"></use></svg></button>
     </div>
@@ -1135,6 +1505,21 @@
       <dl class="lb-info-list" id="lbInfoList"></dl>
       <div class="lb-info-links" id="lbInfoLinks"></div>
     </aside>
+  </div>
+
+  <!-- ============ 上传队列图片预览 ============ -->
+  <div class="qpreview" id="queuePreview" hidden role="dialog" aria-modal="true" aria-label="队列图片预览">
+    <button class="qpreview-close" id="queuePreviewClose" type="button" aria-label="关闭预览">
+      <svg class="icon"><use href="#i-close"></use></svg>
+    </button>
+    <button class="qpreview-nav prev" id="queuePreviewPrev" type="button" aria-label="上一张">‹</button>
+    <img id="queuePreviewImg" alt="" draggable="false" />
+    <button class="qpreview-nav next" id="queuePreviewNext" type="button" aria-label="下一张">›</button>
+    <div class="qpreview-cap">
+      <span class="qpreview-name" id="queuePreviewName"></span>
+      <span class="qpreview-meta" id="queuePreviewMeta"></span>
+      <span class="qpreview-hint" id="queuePreviewHint"></span>
+    </div>
   </div>
 
   <!-- 全局提示 -->

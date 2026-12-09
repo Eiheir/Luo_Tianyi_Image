@@ -22,7 +22,9 @@ const { loadConfig, safeJoinImage, ASSET_ROOT } = require('./core/config');
 const classify = require('./core/classify');
 const dedup = require('./core/dedup');
 const storage = require('./core/storage');
+const metadata = require('./core/metadata');
 const links = require('./core/links');
+const provenance = require('./core/provenance');
 const gitops = require('./core/gitops');
 const uploader = require('./core/uploader');
 const converter = require('./core/converter');
@@ -39,7 +41,7 @@ const cfg = loadConfig();
 
 /** 确保模块私有目录存在（全部位于 manager/.cache 与 manager/.trash，不碰图库） */
 async function ensureDirs() {
-  for (const dir of [cfg._paths.tmpDir, cfg._paths.thumbDir, cfg._paths.logDir, cfg._paths.trashDir]) {
+  for (const dir of [cfg._paths.tmpDir, cfg._paths.thumbDir, cfg._paths.logDir, cfg._paths.trashDir, cfg._paths.localDir]) {
     await fsp.mkdir(dir, { recursive: true });
   }
 }
@@ -248,6 +250,69 @@ function uploadHandler(req, res) {
   });
 }
 
+/** 上传结束后记录自动溯源信息（原始文件名 / EXIF 作者 / URL 来源），只填充空字段 */
+async function recordUploadMeta(results, opts = {}) {
+  const changed = metadata.recordUpload(index, results, opts);
+  if (changed) {
+    await metadata.save();
+    schedulePublishPublic();
+  }
+}
+
+/* ---------- 公开标注：作者 / 来源随 Git 同步进入仓库 ---------- */
+
+// 只有这些字段会写进 LTYpicture/attribution.json；描述、备注、许可等仍留在本地
+const PUBLIC_ATTRIBUTION_FIELDS = ['author', 'authorUrl', 'source', 'sourceUrl', 'platform'];
+let publicAttributionTimer = null;
+
+/**
+ * 生成 LTYpicture/attribution.json：按当前索引的 rel 输出作者/来源，供网站或第三方读取。
+ * 内容没变时不重写文件，避免每次同步都产生只改 updatedAt 的噪音提交。
+ */
+async function publishPublicAttribution() {
+  const images = {};
+  let count = 0;
+  for (const rel of Object.keys(index.items || {}).sort()) {
+    const it = index.items[rel] || {};
+    const entry = metadata.get(it.md5);
+    if (!entry) continue;
+    const pub = {};
+    for (const field of PUBLIC_ATTRIBUTION_FIELDS) if (entry[field]) pub[field] = entry[field];
+    if (!Object.keys(pub).length) continue;
+    images[rel] = pub;
+    count += 1;
+  }
+  const file = path.join(cfg._paths.imageRoot, 'attribution.json');
+  let prev = null;
+  try { prev = JSON.parse(await fsp.readFile(file, 'utf8')); } catch (e) { /* 首次生成 */ }
+  if (prev && Array.isArray(prev.fields) &&
+      prev.fields.join('|') === PUBLIC_ATTRIBUTION_FIELDS.join('|') &&
+      JSON.stringify(prev.images || {}) === JSON.stringify(images)) {
+    return { file, count, changed: false };
+  }
+  const data = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    fields: PUBLIC_ATTRIBUTION_FIELDS,
+    count,
+    images
+  };
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  await fsp.rename(tmp, file);
+  return { file, count, changed: true };
+}
+
+/** 标注变更后延迟合并写入，避免批量操作时反复重写公开文件 */
+function schedulePublishPublic(delay = 1200) {
+  if (publicAttributionTimer) clearTimeout(publicAttributionTimer);
+  publicAttributionTimer = setTimeout(() => {
+    publicAttributionTimer = null;
+    publishPublicAttribution().catch((e) => logError('publishPublicAttribution', e));
+  }, delay);
+}
+
 async function handleUpload(req, res) {
   if (!req.files || req.files.length === 0) return fail(res, 400, '未收到任何文件');
   // 批级选项：以 JSON 字符串随表单上传，前端传 options 字段
@@ -258,6 +323,7 @@ async function handleUpload(req, res) {
   // 注：multer 在部分环境下按 latin1 传输原始文件名，此处转回 utf8 保证中文名展示正常
 
   const { results, summary } = await withProcessLock(() => uploader.processBatch(cfg, index, files, opts));
+  await recordUploadMeta(results, opts);
   await history.record(cfg, 'upload',
     `上传 ${summary.total} 张：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
     { via: 'web', ok: summary.ok, failed: summary.failed });
@@ -299,10 +365,15 @@ async function handleExternalUpload(req, res) {
     quality: Number(pick('quality')) || undefined,
     onDuplicate: pick('onDuplicate') || undefined,
     stripMeta: String(pick('stripMeta')) !== 'false',
-    linkType: pick('linkType') || cfg.linkFormat
+    linkType: pick('linkType') || cfg.linkFormat,
+    // 外部工具可带 author/source/platform 查询参数，自动写入标注
+    author: pick('author') || '',
+    source: pick('source') || '',
+    platform: pick('platform') || ''
   };
   const files = req.files.map((f) => ({ tmpPath: f.path, originalName: Buffer.from(f.originalname, 'latin1').toString('utf8') }));
   const { results, summary } = await withProcessLock(() => uploader.processBatch(cfg, index, files, opts));
+  await recordUploadMeta(results, opts);
   const firstOk = results.find((r) => r.status === 'ok' || r.status === 'duplicate');
   await history.record(cfg, 'upload',
     `外部工具上传 ${summary.total} 张：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
@@ -437,26 +508,825 @@ function saveColorCache() {
   return colorSaveChain;
 }
 
-/** 用缩略图缩到 1×1 得到整体平均色；透明背景按白底处理，避免 PNG 变成黑色 */
-async function averageColorOf(cfg, rel) {
-  const buf = await storage.makeThumbnail(cfg, rel, 96);
-  const raw = await sharp(buf)
-    .flatten({ background: '#ffffff' })
-    .resize(1, 1, { fit: 'fill' })
-    .removeAlpha()
+/** 主色算法版本：算法升级后旧缓存自动失效并重算 */
+const COLOR_ALGO_VERSION = 6;
+
+/* ---------- 颜色科学：sRGB ↔ CIELAB / CIEDE2000 ---------- */
+
+function srgbToLinear(c) {
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function linearToSrgb(c) {
+  return c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
+}
+
+/** sRGB（0..1）→ CIELAB（D65） */
+function rgbToLab(r, g, b) {
+  const R = srgbToLinear(r), G = srgbToLinear(g), B = srgbToLinear(b);
+  const X = (R * 0.4124564 + G * 0.3575761 + B * 0.1804375) / 0.95047;
+  const Y = (R * 0.2126729 + G * 0.7151522 + B * 0.0721750);
+  const Z = (R * 0.0193339 + G * 0.1191920 + B * 0.9503041) / 1.08883;
+  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f(X), fy = f(Y), fz = f(Z);
+  return { L: 116 * fy - 16, a: 500 * (fx - fy), b: 200 * (fy - fz) };
+}
+
+/** CIELAB → sRGB（0..1，自动裁剪到色域） */
+function labToRgb(L, a, b) {
+  const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+  const finv = (t) => {
+    const t3 = t ** 3;
+    return t3 > 0.008856 ? t3 : (t - 16 / 116) / 7.787;
+  };
+  const X = finv(fx) * 0.95047, Y = finv(fy), Z = finv(fz) * 1.08883;
+  const R = X * 3.2404542 + Y * -1.5371385 + Z * -0.4985314;
+  const G = X * -0.9692660 + Y * 1.8760108 + Z * 0.0415560;
+  const B = X * 0.0556434 + Y * -0.2040259 + Z * 1.0572252;
+  return [R, G, B].map((c) => Math.max(0, Math.min(1, linearToSrgb(c))));
+}
+
+function rgbHex(r, g, b) {
+  return '#' + [r, g, b].map((c) => {
+    const v = Math.round(Math.max(0, Math.min(1, c)) * 255);
+    return v.toString(16).padStart(2, '0');
+  }).join('');
+}
+
+function hexToLab(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return { L: 0, a: 0, b: 0 };
+  const n = parseInt(m[1], 16);
+  return rgbToLab(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+}
+
+/** CIEDE2000 色差（kL=kC=kH=1），比 RGB/HSV 距离更接近人眼感受 */
+function deltaE2000(lab1, lab2) {
+  const rad = Math.PI / 180, deg = 180 / Math.PI;
+  const { L: L1, a: a1, b: b1 } = lab1;
+  const { L: L2, a: a2, b: b2 } = lab2;
+  const C1 = Math.hypot(a1, b1), C2 = Math.hypot(a2, b2);
+  const Cbar = (C1 + C2) / 2;
+  const Cbar7 = Cbar ** 7;
+  const G = 0.5 * (1 - Math.sqrt(Cbar7 / (Cbar7 + 25 ** 7)));
+  const a1p = (1 + G) * a1, a2p = (1 + G) * a2;
+  const C1p = Math.hypot(a1p, b1), C2p = Math.hypot(a2p, b2);
+  const h1p = C1p === 0 ? 0 : (Math.atan2(b1, a1p) * deg + 360) % 360;
+  const h2p = C2p === 0 ? 0 : (Math.atan2(b2, a2p) * deg + 360) % 360;
+  const dLp = L2 - L1;
+  const dCp = C2p - C1p;
+  let dhp = 0;
+  if (C1p * C2p !== 0) {
+    dhp = h2p - h1p;
+    if (dhp > 180) dhp -= 360;
+    else if (dhp < -180) dhp += 360;
+  }
+  const dHp = 2 * Math.sqrt(C1p * C2p) * Math.sin((dhp * rad) / 2);
+  const Lbarp = (L1 + L2) / 2;
+  const Cbarp = (C1p + C2p) / 2;
+  let hbarp;
+  if (C1p * C2p === 0) hbarp = h1p + h2p;
+  else if (Math.abs(h1p - h2p) <= 180) hbarp = (h1p + h2p) / 2;
+  else if (h1p + h2p < 360) hbarp = (h1p + h2p + 360) / 2;
+  else hbarp = (h1p + h2p - 360) / 2;
+  const T = 1
+    - 0.17 * Math.cos((hbarp - 30) * rad)
+    + 0.24 * Math.cos(2 * hbarp * rad)
+    + 0.32 * Math.cos((3 * hbarp + 6) * rad)
+    - 0.20 * Math.cos((4 * hbarp - 63) * rad);
+  const dTheta = 30 * Math.exp(-(((hbarp - 275) / 25) ** 2));
+  const RC = 2 * Math.sqrt(Cbarp ** 7 / (Cbarp ** 7 + 25 ** 7));
+  const SL = 1 + (0.015 * (Lbarp - 50) ** 2) / Math.sqrt(20 + (Lbarp - 50) ** 2);
+  const SC = 1 + 0.045 * Cbarp;
+  const SH = 1 + 0.015 * Cbarp * T;
+  const RT = -Math.sin(2 * dTheta * rad) * RC;
+  return Math.sqrt(
+    (dLp / SL) ** 2 + (dCp / SC) ** 2 + (dHp / SH) ** 2 +
+    RT * (dCp / SC) * (dHp / SH)
+  );
+}
+
+/**
+ * 归类参考色：每个分类给 3 个明度/饱和度变体，取到任意一个原型的最小色差。
+ * 这样深红/浅红、藏蓝/天蓝、棕/橙等不会因为单一原型而跑偏。
+ */
+const COLOR_PROTOTYPES = {
+  red: ['#e53935', '#8e1b1b', '#ff8a80'],
+  orange: ['#fb8c00', '#8d4e00', '#ffcc80'],
+  yellow: ['#fdd835', '#8d7a00', '#fff59d'],
+  green: ['#43a047', '#1b5e20', '#a5d6a7'],
+  cyan: ['#00acc1', '#006064', '#80deea'],
+  blue: ['#1e88e5', '#0d2b52', '#90caf9'],
+  purple: ['#8e24aa', '#4a148c', '#ce93d8'],
+  pink: ['#ec407a', '#880e4f', '#f8bbd0']
+};
+const COLOR_PROTOTYPE_LABS = Object.entries(COLOR_PROTOTYPES).map(([bucket, hexes]) => ({
+  bucket,
+  labs: hexes.map(hexToLab)
+}));
+
+/** 把 Lab 颜色归类到 9 个筛选分类之一 */
+function classifyLabColor(L, a, b) {
+  if (Math.hypot(a, b) < 5) return 'mono';
+  let best = 'mono', bestDist = Infinity;
+  for (const { bucket, labs } of COLOR_PROTOTYPE_LABS) {
+    for (const lab of labs) {
+      const d = deltaE2000({ L, a, b }, lab);
+      if (d < bestDist) { bestDist = d; best = bucket; }
+    }
+  }
+  return best;
+}
+
+/** 确定性随机数（固定种子，保证同一张图每次聚类结果一致） */
+function seededRandom(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** CIELAB 空间 k-means（k-means++ 初始化，固定种子） */
+function kmeansLab(points, k, iterations = 12) {
+  if (!points.length) return [];
+  const rnd = seededRandom(0x9e3779b9);
+  const centers = [{ ...points[Math.floor(rnd() * points.length)] }];
+  while (centers.length < Math.min(k, points.length)) {
+    const d2 = points.map((p) => {
+      let min = Infinity;
+      for (const c of centers) {
+        const d = (p.L - c.L) ** 2 + (p.a - c.a) ** 2 + (p.b - c.b) ** 2;
+        if (d < min) min = d;
+      }
+      return min;
+    });
+    let total = 0;
+    for (const d of d2) total += d;
+    let r = rnd() * total;
+    let idx = 0;
+    while (idx < d2.length - 1 && r > d2[idx]) { r -= d2[idx]; idx += 1; }
+    centers.push({ ...points[idx] });
+  }
+  const sums = centers.map(() => ({ L: 0, a: 0, b: 0, n: 0 }));
+  for (let iter = 0; iter < iterations; iter += 1) {
+    for (const s of sums) { s.L = 0; s.a = 0; s.b = 0; s.n = 0; }
+    for (const p of points) {
+      let best = 0, bestDist = Infinity;
+      for (let i = 0; i < centers.length; i += 1) {
+        const c = centers[i];
+        const d = (p.L - c.L) ** 2 + (p.a - c.a) ** 2 + (p.b - c.b) ** 2;
+        if (d < bestDist) { bestDist = d; best = i; }
+      }
+      const s = sums[best];
+      s.L += p.L; s.a += p.a; s.b += p.b; s.n += 1;
+    }
+    let moved = 0;
+    for (let i = 0; i < centers.length; i += 1) {
+      const s = sums[i];
+      if (!s.n) continue;
+      const next = { L: s.L / s.n, a: s.a / s.n, b: s.b / s.n };
+      moved += Math.abs(next.L - centers[i].L) + Math.abs(next.a - centers[i].a) + Math.abs(next.b - centers[i].b);
+      centers[i] = next;
+    }
+    if (moved < 0.01) break;
+  }
+  // 用最终中心再分配一次，避免达到迭代上限时簇统计仍对应上一轮中心
+  for (const s of sums) { s.L = 0; s.a = 0; s.b = 0; s.n = 0; }
+  for (const p of points) {
+    let best = 0, bestDist = Infinity;
+    for (let i = 0; i < centers.length; i += 1) {
+      const c = centers[i];
+      const d = (p.L - c.L) ** 2 + (p.a - c.a) ** 2 + (p.b - c.b) ** 2;
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    const s = sums[best];
+    s.L += p.L; s.a += p.a; s.b += p.b; s.n += 1;
+  }
+  return sums.filter((s) => s.n > 0).map((s) => ({
+    L: s.L / s.n, a: s.a / s.n, b: s.b / s.n,
+    count: s.n, chroma: Math.hypot(s.a / s.n, s.b / s.n)
+  }));
+}
+
+/**
+ * 计算图片主色与分类：
+ *  1. 缩略图转 CIELAB，用 k-means 聚成 5 个颜色簇（比按色相投票更能处理渐变/多主色）；
+ *  2. 排除低彩度的灰白黑簇，按「像素覆盖 × 彩度」选主簇；
+ *  3. 主簇中心转回 sRGB 作为代表色，并用 CIEDE2000 最近邻归类；
+ *  4. 彩色像素过少时回退为整体平均色（黑白灰）。
+ */
+async function dominantColorOf(cfg, rel) {
+  const buf = await storage.makeThumbnail(cfg, rel, 128);
+  const { data, info } = await sharp(buf)
+    .resize(64, 64, { fit: 'inside', withoutEnlargement: true })
+    .ensureAlpha()
     .raw()
-    .toBuffer();
-  if (raw.length < 3) throw new Error('无法读取颜色');
-  return '#' + [raw[0], raw[1], raw[2]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+    .toBuffer({ resolveWithObject: true });
+  const ch = info.channels;
+  const count = info.width * info.height;
+  const points = [];
+  let sumL = 0, sumA = 0, sumB = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const o = i * ch;
+    const alpha = data[o + 3] / 255;
+    if (alpha < 0.25) continue; // 基本透明的像素不参与
+    const lab = rgbToLab(data[o] / 255, data[o + 1] / 255, data[o + 2] / 255);
+    points.push(lab);
+    sumL += lab.L; sumA += lab.a; sumB += lab.b;
+  }
+  if (!points.length) throw new Error('无法读取颜色');
+
+  const avg = { L: sumL / points.length, a: sumA / points.length, b: sumB / points.length };
+  const clusters = kmeansLab(points, 5);
+  const total = points.length;
+  // 低彩度或过暗/过亮的簇不参与主色竞争（但整体平均色仍用于黑白灰回退）
+  // 黑白灰判定从严：只要有 1% 以上像素带明显色相，就归入对应颜色，不轻易判成黑白灰
+  const chromatic = clusters.filter((c) => c.chroma >= 7 && c.L > 4 && c.L < 98);
+  const chromaticCount = chromatic.reduce((n, c) => n + c.count, 0);
+
+  const monoResult = () => {
+    const [r, g, b] = labToRgb(avg.L, avg.a, avg.b);
+    const color = rgbHex(r, g, b);
+    return { color, bucket: 'mono', sets: [{ bucket: 'mono', color, share: 1 }] };
+  };
+  if (!chromatic.length || chromaticCount < total * 0.01) return monoResult();
+
+  // 按分类聚合成「颜色系」：一张图可以同时拥有多个颜色系（黑白灰不参与多色系）
+  const familyMap = new Map();
+  for (const c of chromatic) {
+    const bucket = classifyLabColor(c.L, c.a, c.b);
+    if (bucket === 'mono') continue;
+    let f = familyMap.get(bucket);
+    if (!f) {
+      f = { bucket, count: 0, score: 0, best: c };
+      familyMap.set(bucket, f);
+    }
+    f.count += c.count;
+    // 覆盖面积为主，彩度作为同面积时的加分项
+    f.score += c.count * (0.55 + 0.45 * Math.min(1, c.chroma / 60));
+    if (c.count > f.best.count) f.best = c;
+  }
+  const families = [...familyMap.values()]
+    .map((f) => {
+      const [r, g, b] = labToRgb(f.best.L, f.best.a, f.best.b);
+      return {
+        bucket: f.bucket, color: rgbHex(r, g, b),
+        count: f.count, score: f.score, share: f.count / total
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.count - a.count);
+  if (!families.length) return monoResult();
+
+  // 主色系必留；并列色系至少占全图 6%，最多保留 3 个
+  const picked = [];
+  for (const f of families) {
+    if (picked.length >= 3) break;
+    if (picked.length === 0 || f.count >= total * 0.06) picked.push(f);
+  }
+  const sets = picked.map((f) => ({
+    bucket: f.bucket,
+    color: f.color,
+    share: Math.round(f.share * 100) / 100
+  }));
+  return { color: sets[0].color, bucket: sets[0].bucket, sets };
 }
 
 app.get('/api/images', wrap(async (req, res) => {
   // 复用带 TTL 的扫描结果：与 /api/stats 并发时只扫一次库，消除重复 stat 与索引竞态
   await getIndex();
-  ok(res, storage.listImages(index, cfg, {
+  const rows = storage.listImages(index, cfg, {
     category: req.query.category, format: req.query.format, q: req.query.q,
     minSize: req.query.minSize, minWidth: req.query.minWidth
+  });
+  // 附带本地标注（按内容 md5 关联），前端用于展示、搜索与覆盖率统计
+  for (const row of rows) {
+    const it = index.items[row.rel] || {};
+    row.md5 = it.md5 || '';
+    Object.assign(row, metadata.brief(it.md5));
+  }
+  ok(res, rows);
+}));
+
+/* ---------- 作者 / 出处标注（只存本地 manager/.local） ---------- */
+
+/** 把前端/CSV 里的路径规范化为图库相对路径（兼容 LTYpicture/ 前缀与反斜杠） */
+function normalizeRelInput(value) {
+  let rel = String(value || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const root = String(cfg.imageRoot || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (root && rel.startsWith(`${root}/`)) rel = rel.slice(root.length + 1);
+  return rel;
+}
+
+/** 解析一组图片路径 → { rel, md5 }；不在索引中的条目跳过 */
+function metaTargets(paths) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(paths) ? paths : []) {
+    const rel = normalizeRelInput(raw);
+    if (!rel || seen.has(rel)) continue;
+    const it = index.items[rel];
+    if (!it) continue;
+    seen.add(rel);
+    out.push({ rel, md5: it.md5 || '' });
+  }
+  return out;
+}
+
+/** 单图/批量读取标注（不传路径时只返回覆盖率） */
+app.get('/api/meta', wrap(async (req, res) => {
+  await getIndex();
+  const raw = req.query.p || req.query.paths;
+  if (!raw) return ok(res, { coverage: metadata.coverage(index) });
+  const paths = Array.isArray(raw) ? raw : String(raw).split(',');
+  const items = metaTargets(paths).map((t) => ({
+    rel: t.rel,
+    md5: t.md5,
+    meta: metadata.brief(t.md5)
   }));
+  ok(res, { items, coverage: metadata.coverage(index) });
+}));
+
+/**
+ * 设置标注。body: { paths: string[], patch: { author, authorUrl, source, ... }, onlyEmpty?: boolean }
+ * patch 中空字符串 = 清除该字段；onlyEmpty = 只填充当前为空的字段（批量时避免覆盖已有值）。
+ */
+app.post('/api/meta', wrap(async (req, res) => {
+  await getIndex();
+  const body = req.body || {};
+  const targets = metaTargets(body.paths);
+  if (!targets.length) return fail(res, 400, '没有找到可标注的图片');
+  const patch = body.patch && typeof body.patch === 'object' ? body.patch : null;
+  if (!patch || !Object.keys(patch).length) return fail(res, 400, '缺少要保存的标注字段');
+  const onlyEmpty = !!body.onlyEmpty;
+
+  let updated = 0;
+  for (const target of targets) {
+    let fields = patch;
+    if (onlyEmpty) {
+      const current = metadata.get(target.md5) || {};
+      fields = {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (!current[key] || !String(current[key]).trim()) fields[key] = value;
+      }
+      if (!Object.keys(fields).length) continue;
+    }
+    const before = JSON.stringify(metadata.brief(target.md5));
+    metadata.set(target.md5, fields, { lastPath: target.rel });
+    if (JSON.stringify(metadata.brief(target.md5)) !== before) updated += 1;
+  }
+  if (updated > 0) { await metadata.save(); schedulePublishPublic(); }
+  const items = targets.map((t) => ({ rel: t.rel, md5: t.md5, ...metadata.brief(t.md5) }));
+  ok(res, { updated, skipped: targets.length - updated, items, coverage: metadata.coverage(index) });
+}));
+
+/**
+ * 批量设置标注（供本地批处理脚本使用，保证只有 Web 服务一个写入者）。
+ * body: { items: [{ rel?|md5?, patch?, onlyEmpty?, appendNote? }] }
+ * 单次建议 <= 50 条，避免 JSON 请求体过大。
+ */
+app.post('/api/meta/batch', wrap(async (req, res) => {
+  await getIndex();
+  const body = req.body || {};
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length) return fail(res, 400, '缺少 items');
+  if (items.length > 200) return fail(res, 400, '单批最多 200 条');
+
+  const md5Set = new Set(Object.values(index.items).map((it) => it && it.md5).filter(Boolean));
+  const seen = new Set();
+  let updated = 0;
+  let skipped = 0;
+  const errors = [];
+  const out = [];
+
+  for (const item of items) {
+    const rel = normalizeRelInput(item && item.rel);
+    const it = rel ? index.items[rel] : null;
+    const md5 = (it && it.md5) || (item && md5Set.has(item.md5) ? item.md5 : '');
+    if (!md5) {
+      skipped += 1;
+      errors.push(`未匹配：${(item && (item.rel || item.md5)) || '空条目'}`);
+      continue;
+    }
+    const key = rel || md5;
+    if (seen.has(key)) { skipped += 1; continue; }
+    seen.add(key);
+
+    const lastPath = rel || (metadata.get(md5) || {}).lastPath;
+    const patch = item.patch && typeof item.patch === 'object' ? item.patch : {};
+    let changed = false;
+
+    if (Object.keys(patch).length) {
+      let fields = patch;
+      if (item.onlyEmpty) {
+        const current = metadata.get(md5) || {};
+        fields = {};
+        for (const [field, value] of Object.entries(patch)) {
+          if (!current[field] || !String(current[field]).trim()) fields[field] = value;
+        }
+      }
+      if (Object.keys(fields).length) {
+        const before = JSON.stringify(metadata.brief(md5));
+        metadata.set(md5, fields, { lastPath });
+        if (JSON.stringify(metadata.brief(md5)) !== before) changed = true;
+      }
+    }
+
+    // appendNote 独立于 onlyEmpty：用于追加“以图搜图证据”，不覆盖用户已有备注
+    if (item.appendNote) {
+      const current = metadata.get(md5) || {};
+      const add = String(item.appendNote).trim();
+      if (add && !String(current.note || '').includes(add)) {
+        const note = current.note ? `${current.note}\n${add}` : add;
+        metadata.set(md5, { note }, { lastPath });
+        changed = true;
+      }
+    }
+
+    if (changed) updated += 1;
+    out.push({ rel: rel || (metadata.get(md5) || {}).lastPath || '', md5, ...metadata.brief(md5) });
+  }
+
+  if (updated > 0) { await metadata.save(); schedulePublishPublic(); }
+  ok(res, { updated, skipped, errors, items: out, coverage: metadata.coverage(index) });
+}));
+
+/** 清除一组图片的全部标注 */
+app.post('/api/meta/clear', wrap(async (req, res) => {
+  await getIndex();
+  const targets = metaTargets((req.body || {}).paths);
+  if (!targets.length) return fail(res, 400, '没有找到可清除的图片');
+  let cleared = 0;
+  const empty = {};
+  for (const field of metadata.FIELDS) empty[field] = '';
+  for (const target of targets) {
+    if (metadata.get(target.md5)) {
+      metadata.set(target.md5, empty);
+      cleared += 1;
+    }
+  }
+  if (cleared > 0) { await metadata.save(); schedulePublishPublic(); }
+  ok(res, { cleared, coverage: metadata.coverage(index) });
+}));
+
+/** 导出全部图片的标注 CSV（Excel 可直接打开；空字段也保留完整行，方便补录） */
+app.get('/api/meta/export', wrap(async (req, res) => {
+  await getIndex();
+  const csv = '\uFEFF' + metadata.exportCsv(index);
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="gallery-metadata-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.send(csv);
+}));
+
+/**
+ * 导入 CSV。body: { csv: string }
+ * 按 md5 优先匹配，其次按 path；单元格空 = 不改动，__clear__ = 清除该字段。
+ */
+app.post('/api/meta/import', wrap(async (req, res) => {
+  await getIndex();
+  const csv = String((req.body || {}).csv || '');
+  if (!csv.trim()) return fail(res, 400, 'CSV 内容为空');
+  if (csv.length > 2 * 1024 * 1024) return fail(res, 400, 'CSV 超过 2MB，请拆分导入');
+  const report = metadata.importCsv(csv, index, normalizeRelInput);
+  if (report.updated > 0) { await metadata.save(); schedulePublishPublic(); }
+  await history.record(cfg, 'metadata',
+    `导入标注 CSV：更新 ${report.updated} 张${report.unmatched ? ` · 未匹配 ${report.unmatched}` : ''}`,
+    { rows: report.rows, updated: report.updated, cleared: report.cleared });
+  ok(res, { ...report, coverage: metadata.coverage(index) });
+}));
+
+/** 手动重建公开标注文件（作者/来源 → LTYpicture/attribution.json） */
+app.post('/api/meta/publish', wrap(async (req, res) => {
+  await getIndex();
+  const out = await publishPublicAttribution();
+  await history.record(cfg, 'metadata', `生成公开标注文件：${out.count} 张`);
+  ok(res, { ...out, file: path.relative(cfg._paths.repoRoot, out.file).replace(/\\/g, '/') });
+}));
+
+/** 元数据每日备份列表 */
+app.get('/api/meta/backups', wrap(async (req, res) => {
+  ok(res, { items: await metadata.listBackups(), keep: 30 });
+}));
+
+/** 标签列表（数量降序） */
+app.get('/api/meta/tags', wrap(async (req, res) => {
+  await getIndex();
+  ok(res, { items: metadata.tagCounts(index) });
+}));
+
+/** 给一组图片加/减标签 */
+app.post('/api/meta/tags/apply', wrap(async (req, res) => {
+  await getIndex();
+  const body = req.body || {};
+  const targets = metaTargets(body.paths);
+  if (!targets.length) return fail(res, 400, '没有找到可操作的图片');
+  const clean = (v) => [...new Set((Array.isArray(v) ? v : [])
+    .map((s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim())
+    .filter(Boolean))].slice(0, 30);
+  const add = clean(body.add);
+  const removeSet = new Set(clean(body.remove));
+  let updated = 0;
+  for (const target of targets) {
+    const entry = metadata.get(target.md5) || {};
+    const current = Array.isArray(entry.tags) ? entry.tags : [];
+    const next = [...new Set([
+      ...current.filter((t) => !removeSet.has(t)),
+      ...add
+    ])].slice(0, 30);
+    if (JSON.stringify(current) === JSON.stringify(next)) continue;
+    metadata.set(target.md5, { tags: next }, { lastPath: target.rel });
+    updated += 1;
+  }
+  if (updated) { await metadata.save(); schedulePublishPublic(); }
+  ok(res, { updated, items: targets.map((t) => ({ rel: t.rel, ...metadata.brief(t.md5) })) });
+}));
+
+/** 重命名/合并标签（to 为空 = 删除该标签） */
+app.post('/api/meta/tags/rename', wrap(async (req, res) => {
+  await getIndex();
+  const body = req.body || {};
+  const from = String(body.from || '').trim();
+  if (!from) return fail(res, 400, '缺少原标签');
+  const to = String(body.to || '').trim();
+  const updated = metadata.renameTag(from, to);
+  if (updated) { await metadata.save(); schedulePublishPublic(); }
+  ok(res, { updated, items: metadata.tagCounts(index) });
+}));
+/* ---------- 监听本地文件夹：新文件自动导入 ---------- */
+
+const watchState = {
+  dir: '', timer: null, seen: new Set(), importing: false,
+  error: '', startedAt: 0, imported: 0, lastImportAt: 0
+};
+
+function stopFolderWatch() {
+  if (watchState.timer) clearInterval(watchState.timer);
+  watchState.timer = null;
+}
+
+function watchKey(name, st) {
+  return `${name}|${st.size}|${st.mtimeMs}`;
+}
+
+async function seedFolderWatch() {
+  const allowed = new Set(cfg.naming.allowedExt.map((x) => x.toLowerCase()));
+  const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
+  watchState.seen = new Set();
+  let entries;
+  try { entries = await fsp.readdir(watchState.dir, { withFileTypes: true }); }
+  catch (e) { return; }
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const ext = path.extname(ent.name).slice(1).toLowerCase();
+    if (!allowed.has(ext)) continue;
+    const st = await fsp.stat(path.join(watchState.dir, ent.name)).catch(() => null);
+    if (st && st.size <= maxBytes) watchState.seen.add(watchKey(ent.name, st));
+  }
+}
+
+async function folderWatchTick() {
+  if (!watchState.dir || watchState.importing) return;
+  watchState.importing = true;
+  try {
+    const allowed = new Set(cfg.naming.allowedExt.map((x) => x.toLowerCase()));
+    const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
+    const entries = await fsp.readdir(watchState.dir, { withFileTypes: true });
+    const candidates = [];
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const ext = path.extname(ent.name).slice(1).toLowerCase();
+      if (!allowed.has(ext)) continue;
+      const abs = path.join(watchState.dir, ent.name);
+      const st = await fsp.stat(abs).catch(() => null);
+      if (!st || st.size > maxBytes) continue;
+      const key = watchKey(ent.name, st);
+      if (watchState.seen.has(key)) continue;
+      if (Date.now() - st.mtimeMs < 2000) continue; // 等文件写完
+      watchState.seen.add(key);
+      candidates.push({ src: abs, name: ent.name });
+    }
+    if (!candidates.length) return;
+
+    const files = [];
+    for (const c of candidates) {
+      const tmp = path.join(cfg._paths.tmpDir,
+        `watch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${c.name}`);
+      try {
+        await fsp.copyFile(c.src, tmp);
+        files.push({ tmpPath: tmp, originalName: c.name });
+      } catch (e) { /* 复制失败则跳过 */ }
+    }
+    if (!files.length) return;
+    const { results } = await withProcessLock(() => uploader.processBatch(cfg, index, files, importOptions()));
+    await recordUploadMeta(results, {});
+    const okN = results.filter((r) => r.status === 'ok').length;
+    watchState.imported += okN;
+    watchState.lastImportAt = Date.now();
+    await history.record(cfg, 'upload', `监听文件夹自动导入 ${files.length} 张（成功 ${okN}）`, {
+      dir: watchState.dir
+    });
+  } catch (e) {
+    watchState.error = e.message || String(e);
+  } finally {
+    watchState.importing = false;
+  }
+}
+
+app.get('/api/watch', wrap(async (req, res) => {
+  ok(res, {
+    running: !!watchState.timer,
+    dir: watchState.dir,
+    startedAt: watchState.startedAt,
+    imported: watchState.imported,
+    lastImportAt: watchState.lastImportAt,
+    error: watchState.error
+  });
+}));
+
+app.post('/api/watch/start', wrap(async (req, res) => {
+  const raw = String((req.body || {}).path || '').trim();
+  if (!raw) return fail(res, 400, '请填写要监听的文件夹路径');
+  const dir = path.resolve(raw);
+  let st;
+  try { st = await fsp.stat(dir); } catch (e) { return fail(res, 404, '文件夹不存在'); }
+  if (!st.isDirectory()) return fail(res, 400, '不是文件夹');
+  const inside = (parent) => dir === parent || dir.startsWith(parent + path.sep);
+  if (inside(cfg._paths.imageRoot)) return fail(res, 400, '不能监听图库目录本身');
+  if (inside(cfg._paths.repoRoot)) return fail(res, 400, '不能监听仓库目录');
+  stopFolderWatch();
+  watchState.dir = dir;
+  watchState.startedAt = Date.now();
+  watchState.error = '';
+  watchState.imported = 0;
+  watchState.lastImportAt = 0;
+  await seedFolderWatch();
+  watchState.timer = setInterval(folderWatchTick, 5000);
+  await history.record(cfg, 'upload', `开始监听文件夹：${dir}`);
+  ok(res, { running: true, dir, seeded: watchState.seen.size });
+}));
+
+app.post('/api/watch/stop', wrap(async (req, res) => {
+  const dir = watchState.dir;
+  stopFolderWatch();
+  watchState.dir = '';
+  await history.record(cfg, 'upload', `停止监听文件夹${dir ? `：${dir}` : ''}`);
+  ok(res, { running: false });
+}));
+
+/* ---------- 单图以图搜源（IQDB） ---------- */
+
+// IQDB 对匿名请求有频率限制：串行 + 至少 3 秒间隔；同一内容 24 小时内复用结果
+let iqdbChain = Promise.resolve();
+let iqdbLastAt = 0;
+const iqdbCache = new Map();
+
+function queueIqdbSearch(file) {
+  const run = async () => {
+    const wait = 3000 - (Date.now() - iqdbLastAt);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    iqdbLastAt = Date.now();
+    return provenance.searchIqdb(file);
+  };
+  iqdbChain = iqdbChain.then(run, run);
+  return iqdbChain;
+}
+
+app.post('/api/provenance/iqdb', wrap(async (req, res) => {
+  const rel = normalizeRelInput((req.body || {}).rel);
+  if (!rel) return fail(res, 400, '缺少图片路径');
+  await getIndex();
+  const item = index.items[rel];
+  if (!item) return fail(res, 404, '图片不在图库索引中');
+  const cacheKey = item.md5 || rel;
+  const hit = iqdbCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 24 * 60 * 60 * 1000) {
+    return ok(res, { rel, ms: 0, results: hit.results, note: '图片已上传到 iqdb.org 检索（结果来自缓存）' });
+  }
+  const abs = path.join(cfg._paths.imageRoot, rel.replace(/\//g, path.sep));
+  const started = Date.now();
+  let results;
+  try {
+    results = await queueIqdbSearch(abs);
+  } catch (e) {
+    return fail(res, 502, e.message || 'IQDB 查询失败');
+  }
+  const out = results.slice(0, 8).map((r) => ({
+    similarity: r.similarity,
+    site: r.site,
+    pageUrl: r.pageUrl,
+    tags: r.tags.slice(0, 40)
+  }));
+  // 空结果可能来自 IQDB 临时限流，不缓存，方便稍后重试
+  if (out.length) {
+    iqdbCache.set(cacheKey, { at: Date.now(), results: out });
+    while (iqdbCache.size > 500) iqdbCache.delete(iqdbCache.keys().next().value);
+  }
+  ok(res, {
+    rel,
+    ms: Date.now() - started,
+    results: out,
+    note: '图片已上传到 iqdb.org 进行检索'
+  });
+}));
+
+/* ---------- 图库维护中心 ---------- */
+
+async function dirStats(dir) {
+  let files = 0;
+  let size = 0;
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+  catch (e) { return { files: 0, size: 0 }; }
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const st = await fsp.stat(path.join(dir, ent.name)).catch(() => null);
+    if (!st) continue;
+    files += 1;
+    size += st.size;
+  }
+  return { files, size };
+}
+
+app.get('/api/maintenance/report', wrap(async (req, res) => {
+  await getIndex();
+  const trash = await storage.listTrash(cfg);
+  const trashBatches = new Set(trash.map((t) => t.batchId));
+  const thumbs = await dirStats(cfg._paths.thumbDir);
+  const colorCache = await loadColorCache();
+  const colorEntries = Object.values(colorCache);
+  const colorV6 = colorEntries.filter((x) => x && x.v === COLOR_ALGO_VERSION).length;
+
+  let publicFile = null;
+  try {
+    const file = path.join(cfg._paths.imageRoot, 'attribution.json');
+    const raw = await fsp.readFile(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    const st = await fsp.stat(file);
+    publicFile = {
+      count: parsed.count || Object.keys(parsed.images || {}).length,
+      updatedAt: parsed.updatedAt || '',
+      size: st.size
+    };
+  } catch (e) { /* 尚未生成 */ }
+
+  ok(res, {
+    images: Object.keys(index.items).length,
+    trash: { batches: trashBatches.size, files: trash.length, size: trash.reduce((n, t) => n + (t.size || 0), 0) },
+    thumbs,
+    colors: { entries: colorEntries.length, current: colorV6, version: COLOR_ALGO_VERSION },
+    metadata: { ...metadata.stats(index), coverage: metadata.coverage(index) },
+    publicAttribution: publicFile,
+    cacheDir: cfg._paths.cacheDir,
+    trashDir: cfg._paths.trashDir
+  });
+}));
+
+app.post('/api/maintenance/reindex', wrap(async (req, res) => {
+  scanCache.promise = null;
+  scanCache.at = 0;
+  await getIndex();
+  await history.record(cfg, 'maintenance', `重建图库索引：${Object.keys(index.items).length} 张`);
+  ok(res, { images: Object.keys(index.items).length });
+}));
+
+app.post('/api/maintenance/clean-thumbs', wrap(async (req, res) => {
+  const days = Number((req.body || {}).days);
+  const retention = Number.isFinite(days) && days >= 0 ? days * 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
+  const removed = await storage.cleanThumbCache(cfg, retention);
+  await history.record(cfg, 'maintenance', `清理缩略图缓存：${removed} 个文件`);
+  ok(res, { removed, days: Math.round(retention / 86400000) });
+}));
+
+app.post('/api/maintenance/purge-trash', wrap(async (req, res) => {
+  const list = await storage.listTrash(cfg);
+  const batches = [...new Set(list.map((t) => t.batchId))];
+  let removed = 0;
+  for (const batchId of batches) {
+    const r = await storage.purgeTrash(cfg, batchId).catch(() => null);
+    if (r) removed += Number(r.removed) || 0;
+  }
+  await history.record(cfg, 'maintenance', `清空回收站：${batches.length} 个批次，${removed} 个文件`);
+  ok(res, { batches: batches.length, removed });
+}));
+
+/** 从备份恢复元数据（恢复前会自动生成 before-restore 快照） */
+app.post('/api/meta/restore', wrap(async (req, res) => {
+  const name = String((req.body || {}).name || '');
+  if (!name) return fail(res, 400, '缺少备份文件名');
+  let out;
+  try {
+    out = await metadata.restoreBackup(name);
+  } catch (e) {
+    return fail(res, 400, e.message || '恢复失败');
+  }
+  await getIndex();
+  const pub = await publishPublicAttribution().catch(() => null);
+  await history.record(cfg, 'metadata', `恢复元数据备份 ${name}（${out.entries} 条）`);
+  ok(res, { ...out, publicAttribution: pub ? pub.count : null, coverage: metadata.coverage(index) });
 }));
 
 // 批量分析图片主色调：前端做颜色筛选时按批调用，结果按文件版本缓存
@@ -469,7 +1339,12 @@ app.post('/api/colors', wrap(async (req, res) => {
 
   await getIndex();
   const cache = await loadColorCache();
+  // 表情包不参与颜色分类：GIF/透明背景的颜色不可靠，直接跳过（不返回 color/bucket）
+  const emoticonRoot = String((cfg.classify && cfg.classify.emoticonDir) || 'emoticon')
+    .replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   const colors = {};
+  const buckets = {};
+  const sets = {};
   const failed = {};
   let analyzed = 0;
   let cached = 0;
@@ -481,18 +1356,27 @@ app.post('/api/colors', wrap(async (req, res) => {
       const i = cursor++;
       if (i >= rels.length) return;
       const rel = rels[i];
+      if (emoticonRoot && (rel === emoticonRoot || rel.startsWith(`${emoticonRoot}/`))) continue;
       const it = index.items[rel];
       if (!it) { failed[rel] = '图片不在索引中'; continue; }
       const hit = cache[rel];
-      if (hit && hit.mtime === it.mtime && hit.size === it.size && hit.color) {
+      if (hit && hit.v === COLOR_ALGO_VERSION && hit.mtime === it.mtime && hit.size === it.size &&
+          hit.color && hit.bucket && Array.isArray(hit.sets) && hit.sets.length) {
         colors[rel] = hit.color;
+        buckets[rel] = hit.bucket;
+        sets[rel] = hit.sets;
         cached += 1;
         continue;
       }
       try {
-        const color = await averageColorOf(cfg, rel);
-        cache[rel] = { mtime: it.mtime, size: it.size, color };
-        colors[rel] = color;
+        const result = await dominantColorOf(cfg, rel);
+        cache[rel] = {
+          v: COLOR_ALGO_VERSION, mtime: it.mtime, size: it.size,
+          color: result.color, bucket: result.bucket, sets: result.sets
+        };
+        colors[rel] = result.color;
+        buckets[rel] = result.bucket;
+        sets[rel] = result.sets;
         analyzed += 1;
         changed = true;
       } catch (e) {
@@ -502,7 +1386,7 @@ app.post('/api/colors', wrap(async (req, res) => {
   });
   await Promise.all(workers);
   if (changed) await saveColorCache();
-  ok(res, { colors, failed, analyzed, cached });
+  ok(res, { colors, buckets, sets, failed, analyzed, cached });
 }));
 
 app.get('/api/stats', wrap(async (req, res) => {
@@ -569,6 +1453,39 @@ function dupScanCacheKey(index, cfg, muted) {
   return crypto.createHash('sha1').update(parts.join('\n')).digest('hex');
 }
 
+/** 查重组装饰：附带缩略图信息 + 方向 + 默认保留标记，前端直接渲染 */
+function decorateDupGroup(group, cropThreshold) {
+  // 内部条目保留裁切指纹/缩略图，用于判断谁是被截取的图；响应中不下发这些大字段
+  const internal = group.map((rel) => ({ rel, ...(index.items[rel] || {}) }));
+  const items = internal.map((it) => ({
+    rel: it.rel, name: path.basename(it.rel), w: it.w || 0, h: it.h || 0,
+    size: it.size || 0, sizeText: storage.humanSize(it.size), mtime: it.mtime || 0,
+    orientation: dedup.orientationOfItem({ rel: it.rel, w: it.w, h: it.h }, cfg),
+    crossOrientation: false,
+    cropGroup: false,
+    isCrop: false,
+    keepReason: 'rule',
+    keeper: false
+  }));
+  // 组内出现横/方/竖不同方向 → 可能来自"整图 + 局部裁切"识别
+  const orientations = new Set(items.map((it) => it.orientation).filter(Boolean));
+  const cross = orientations.size > 1;
+  for (const it of items) it.crossOrientation = cross;
+
+  // 跨方向裁切组：智能识别完整原图，保留原图、去除被截取的图；
+  // 非裁切组仍按方向规则（横 > 方 > 竖）选保留项。
+  const cropInfo = dedup.pickCropKeeper(internal, cfg, cropThreshold);
+  const keep = cropInfo ? { rel: cropInfo.keepRel } : dedup.pickKeep(items, cfg);
+  const cropSet = new Set(cropInfo ? cropInfo.cropRels : []);
+  for (const it of items) {
+    it.keeper = it.rel === keep.rel;
+    it.cropGroup = !!cropInfo;
+    it.isCrop = cropSet.has(it.rel);
+    it.keepReason = cropInfo ? 'crop' : 'rule';
+  }
+  return items;
+}
+
 app.post('/api/duplicates/scan', wrap(async (req, res) => {
   const deep = !!(req.body && req.body.deep);
   // deep=true 时补齐缺失的整图指纹；withCrops 确保壁纸拥有局部裁切指纹（首次会慢一些）
@@ -591,41 +1508,9 @@ app.post('/api/duplicates/scan', wrap(async (req, res) => {
     return ok(res, dupScanCache.data);
   }
   const groups = dedup.findDuplicateGroups(index, threshold, muted, { cfg, cropThreshold });
-  // 组内附带缩略图信息 + 方向 + 默认保留标记，前端直接渲染
-  const decorate = (group) => {
-    // 内部条目保留裁切指纹/缩略图，用于判断谁是被截取的图；响应中不下发这些大字段
-    const internal = group.map((rel) => ({ rel, ...(index.items[rel] || {}) }));
-    const items = internal.map((it) => ({
-      rel: it.rel, name: path.basename(it.rel), w: it.w || 0, h: it.h || 0,
-      size: it.size || 0, sizeText: storage.humanSize(it.size), mtime: it.mtime || 0,
-      orientation: dedup.orientationOfItem({ rel: it.rel, w: it.w, h: it.h }, cfg),
-      crossOrientation: false,
-      cropGroup: false,
-      isCrop: false,
-      keepReason: 'rule',
-      keeper: false
-    }));
-    // 组内出现横/方/竖不同方向 → 可能来自"整图 + 局部裁切"识别
-    const orientations = new Set(items.map((it) => it.orientation).filter(Boolean));
-    const cross = orientations.size > 1;
-    for (const it of items) it.crossOrientation = cross;
-
-    // 跨方向裁切组：智能识别完整原图，保留原图、去除被截取的图；
-    // 非裁切组仍按方向规则（横 > 方 > 竖）选保留项。
-    const cropInfo = dedup.pickCropKeeper(internal, cfg, cropThreshold);
-    const keep = cropInfo ? { rel: cropInfo.keepRel } : dedup.pickKeep(items, cfg);
-    const cropSet = new Set(cropInfo ? cropInfo.cropRels : []);
-    for (const it of items) {
-      it.keeper = it.rel === keep.rel;
-      it.cropGroup = !!cropInfo;
-      it.isCrop = cropSet.has(it.rel);
-      it.keepReason = cropInfo ? 'crop' : 'rule';
-    }
-    return items;
-  };
   const data = {
-    exactGroups: groups.exactGroups.map(decorate),
-    similarGroups: groups.similarGroups.map(decorate),
+    exactGroups: groups.exactGroups.map((g) => decorateDupGroup(g, cropThreshold)),
+    similarGroups: groups.similarGroups.map((g) => decorateDupGroup(g, cropThreshold)),
     keepPriority: dedup.keepPriorityOf(cfg),
     cropThreshold,
     scanned: Object.keys(index.items).length,
@@ -633,6 +1518,46 @@ app.post('/api/duplicates/scan', wrap(async (req, res) => {
   };
   dupScanCache = { key: cacheKey, data };
   ok(res, data);
+}));
+
+/* ---------- 单张图片查重（只刷新这一张的指纹，其余复用索引） ---------- */
+app.post('/api/duplicates/scan-one', wrap(async (req, res) => {
+  const rel = normalizeRelInput(req.body && req.body.rel);
+  if (!rel) return fail(res, 400, '缺少图片路径');
+  await getIndex();
+  const cached = index.items[rel];
+  if (!cached) return fail(res, 404, '图片不在图库索引中');
+  let fresh;
+  try {
+    fresh = await dedup.refreshItem(cfg, rel, cached, { needCrops: true });
+  } catch (e) {
+    return fail(res, 404, `无法读取图片：${e.message}`);
+  }
+  const changed = cached.mtime !== fresh.mtime || cached.size !== fresh.size ||
+    cached.md5 !== fresh.md5 || cached.dhash !== fresh.dhash || cached.cropVersion !== fresh.cropVersion;
+  index.items[rel] = fresh;
+  if (changed) await dedup.saveIndex(cfg, index);
+
+  const threshold = Number(cfg.dedup.hammingThreshold) || 5;
+  const cropThreshold = Number(cfg.dedup.cropThreshold) || 5;
+  // 手动忽略过的图片不再参与提示
+  const muted = await dedup.loadIgnoreSet(cfg);
+  const cmp = dedup.compareAgainstLibrary(index, fresh.md5, fresh.dhash, threshold, {
+    cfg, cropThreshold, item: { rel, ...fresh }
+  });
+  const others = (list) => [...new Set(list)].filter((r) => r && r !== rel && !muted.has(r));
+  const exactRels = others(cmp.exact);
+  const similarRels = others(cmp.similar.map((x) => x.rel));
+
+  ok(res, {
+    exactGroups: exactRels.length ? [decorateDupGroup([rel, ...exactRels], cropThreshold)] : [],
+    similarGroups: similarRels.length ? [decorateDupGroup([rel, ...similarRels], cropThreshold)] : [],
+    keepPriority: dedup.keepPriorityOf(cfg),
+    cropThreshold,
+    scanned: Object.keys(index.items).length,
+    target: rel,
+    ignoredPairs: muted.size
+  });
 }));
 
 /* ---------- 查重手动忽略 ---------- */
@@ -672,9 +1597,11 @@ app.post('/api/convert', wrap(async (req, res) => {
   if (!converter.TARGETS[target] || target === 'keep') return fail(res, 400, '无效的目标格式');
   const chosenLinkType = linkType || cfg.linkFormat;
   const results = [];
+  let metaCopied = 0;
   for (const rel of paths) {
     const abs = safeJoinImage(cfg, rel);
     if (!abs) { results.push({ rel, ok: false, error: '非法路径' }); continue; }
+    const oldMd5 = (index.items[rel] || {}).md5 || '';
     try {
       const input = await fsp.readFile(abs);
       const processed = await converter.processImage(input, {
@@ -706,6 +1633,8 @@ app.post('/api/convert', wrap(async (req, res) => {
         return { newRel: `${relDir}/${allocated.fileName}`, st: await fsp.stat(allocated.absPath) };
       });
       const md5 = dedup.md5Of(processed.buffer);
+      // 转换改变字节，把旧内容的作者/出处迁移到新内容（保留旧条目，避免误伤同内容副本）
+      if (metadata.copy(oldMd5, md5)) metaCopied += 1;
       // 壁纸类补充局部裁切指纹，转换后的新文件同样参与跨方向裁切匹配；
       // dHash 与裁切指纹互不依赖，并行解码缩短转换单张的墙钟时间
       const newCat = storage.categoryOf(newRel, cfg);
@@ -734,7 +1663,7 @@ app.post('/api/convert', wrap(async (req, res) => {
       }
       results.push({
         rel, ok: true, newRel, converted: processed.converted,
-        notice: processed.notice || '', trashed,
+        notice: processed.notice || '', trashed, oldMd5, newMd5: md5,
         url: safeLink(newRel, chosenLinkType)
       });
     } catch (e) {
@@ -743,6 +1672,7 @@ app.post('/api/convert', wrap(async (req, res) => {
   }
   // 批末一次性持久化索引（仅当本批确有成功转换时），避免逐张写盘
   if (results.some((r) => r.ok)) await dedup.saveIndex(cfg, index);
+  if (metaCopied > 0) { await metadata.save(); schedulePublishPublic(); }
   const convOk = results.filter((r) => r.ok && !r.skipped).length;
   await history.record(cfg, 'convert',
     `批量转换 ${convOk} 张为 ${target.toUpperCase()}${replaceOriginal ? '（原图已入回收站）' : ''}`,
@@ -771,6 +1701,10 @@ app.post('/api/rotate', wrap(async (req, res) => {
   const okResults = results.filter((r) => r.ok && !r.skipped);
   if (okResults.length > 0) {
     await dedup.saveIndex(cfg, index);
+    // 旋转改变字节，把旧内容的作者/出处迁移到新内容
+    let metaCopied = 0;
+    for (const r of okResults) if (metadata.copy(r.oldMd5, r.newMd5)) metaCopied += 1;
+    if (metaCopied > 0) { await metadata.save(); schedulePublishPublic(); }
     if (okResults.some((r) => r.moved)) await dedup.pruneIgnorePairs(cfg, index);
   }
   const movedN = okResults.filter((r) => r.moved).length;
@@ -793,6 +1727,66 @@ app.get('/api/link', wrap(async (req, res) => {
   const it = index.items[rel] || {};
   ok(res, links.linkBundle(cfg, { rel, name: path.basename(rel), w: it.w, h: it.h }, req.query.type || cfg.linkFormat));
 }));
+
+/* ---------- 随机图 API（给网站小挂件/分享用） ---------- */
+/**
+ * 随机图公共处理：dirOverride 来自路径式 API（/api/random/<目录>），
+ * 查询参数仍可叠加 category/format/tag/color/link/redirect 等过滤。
+ */
+async function handleRandomImage(req, res, dirOverride) {
+  await getIndex();
+  const q = req.query || {};
+  let rows = storage.listImages(index, cfg, {
+    category: q.category, format: q.format, q: q.q,
+    minSize: q.minSize, minWidth: q.minWidth
+  });
+  const rawDir = dirOverride != null ? dirOverride : q.dir;
+  const dir = String(rawDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (dir) {
+    if (dir.split('/').some((seg) => seg === '..' || seg === '.')) {
+      return fail(res, 400, '非法目录');
+    }
+    rows = rows.filter((r) => r.rel === dir || r.rel.startsWith(`${dir}/`));
+  }
+  const tag = String(q.tag || '').trim().toLowerCase();
+  if (tag) {
+    rows = rows.filter((r) => {
+      const brief = metadata.brief((index.items[r.rel] || {}).md5);
+      return Array.isArray(brief.tags) &&
+        brief.tags.some((t) => String(t).toLowerCase().includes(tag));
+    });
+  }
+  const color = String(q.color || '').trim();
+  if (color) {
+    rows = rows.filter((r) => r.category !== 'emoticon'); // 表情包不参与颜色分类
+    const cache = await loadColorCache();
+    rows = rows.filter((r) => {
+      const it = index.items[r.rel] || {};
+      const hit = cache[r.rel];
+      if (!hit || !hit.color || hit.mtime !== it.mtime || hit.size !== it.size) return false;
+      if (Array.isArray(hit.sets) && hit.sets.length) return hit.sets.some((s) => s.bucket === color);
+      return hit.bucket === color;
+    });
+  }
+  if (!rows.length) return fail(res, 404, '没有符合条件的图片');
+  const row = rows[Math.floor(Math.random() * rows.length)];
+  const it = index.items[row.rel] || {};
+  const url = links.buildLink(cfg, row.rel, q.link || cfg.linkFormat);
+  const brief = metadata.brief(it.md5);
+  const out = {
+    rel: row.rel, name: row.name, w: row.w || 0, h: row.h || 0,
+    size: row.size || 0, category: row.category, url
+  };
+  if (brief.tags) out.tags = brief.tags;
+  if (brief.alt) out.alt = brief.alt;
+  res.setHeader('Cache-Control', 'no-store');
+  if (q.redirect === '1' || q.redirect === 'true') return res.redirect(302, url);
+  ok(res, out);
+}
+
+app.get('/api/random', wrap((req, res) => handleRandomImage(req, res, null)));
+// 路径式：/api/random/wallpapers%26illustration/avatar、/api/random/emoticon/流光 …
+app.get('/api/random/*', wrap((req, res) => handleRandomImage(req, res, req.params[0] || '')));
 
 // 批量导出（返回文本，前端负责复制/下载）
 app.post('/api/links/export', wrap(async (req, res) => {
@@ -878,10 +1872,26 @@ app.post('/api/import/url', wrap(async (req, res) => {
   try { u = new URL(raw); } catch (e) { return fail(res, 400, 'URL 格式不正确'); }
   if (!['http:', 'https:'].includes(u.protocol)) return fail(res, 400, '仅支持 http/https URL');
   if (isPrivateHost(u.hostname)) return fail(res, 400, '不允许导入本机或内网地址');
+  // 网页抓图会带上来源页 Referer，部分图床（Pixiv/小红书等）需要它才允许下载
+  let referer = '';
+  const rawReferer = String((req.body && req.body.referer) || '').trim();
+  if (rawReferer) {
+    try {
+      const ru = new URL(rawReferer);
+      if (['http:', 'https:'].includes(ru.protocol)) referer = ru.href;
+    } catch (e) { /* 忽略非法 Referer */ }
+  }
   const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
   let response;
   try {
-    response = await fetch(u, { signal: AbortSignal.timeout(60000), redirect: 'follow' });
+    response = await fetch(u, {
+      signal: AbortSignal.timeout(60000),
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        ...(referer ? { Referer: referer } : {})
+      }
+    });
   } catch (e) {
     return fail(res, 502, `下载失败：${e.message}`);
   }
@@ -912,6 +1922,7 @@ app.post('/api/import/url', wrap(async (req, res) => {
     const { results, summary } = await withProcessLock(() =>
       uploader.processBatch(cfg, index, [{ tmpPath, originalName: base }], importOptions())
     );
+    await recordUploadMeta(results, { sourceUrl: u.href, platform: u.hostname });
     await history.record(cfg, 'upload',
       `URL 导入 ${base}：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
       { via: 'url', url: u.href });
@@ -920,6 +1931,122 @@ app.post('/api/import/url', wrap(async (req, res) => {
     await fsp.unlink(tmpPath).catch(() => {});
     throw e;
   }
+}));
+
+/* ---------- 网页抓图：拉取页面里的图片候选，供前端勾选后导入 ---------- */
+
+function decodeHtmlEntities(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+}
+
+function parseTagAttrs(tag) {
+  const attrs = {};
+  const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  let m;
+  while ((m = re.exec(tag))) {
+    attrs[m[1].toLowerCase()] = decodeHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return attrs;
+}
+
+app.post('/api/import/page', wrap(async (req, res) => {
+  const raw = String((req.body && req.body.url) || '').trim();
+  let u;
+  try { u = new URL(raw); } catch (e) { return fail(res, 400, 'URL 格式不正确'); }
+  if (!['http:', 'https:'].includes(u.protocol)) return fail(res, 400, '仅支持 http/https URL');
+  if (isPrivateHost(u.hostname)) return fail(res, 400, '不允许抓取本机或内网地址');
+
+  let response;
+  try {
+    response = await fetch(u, {
+      signal: AbortSignal.timeout(30000),
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,image/*;q=0.8,*/*;q=0.5',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6'
+      }
+    });
+  } catch (e) {
+    return fail(res, 502, `抓取失败：${e.message}`);
+  }
+  if (!response.ok) return fail(res, 502, `抓取失败（HTTP ${response.status}）`);
+  const finalUrl = response.url || u.href;
+  const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+
+  // 直接贴了图片链接：返回单张候选，前端仍可走勾选导入
+  if (contentType.startsWith('image/')) {
+    const name = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'image');
+    return ok(res, {
+      page: { url: finalUrl, title: '', author: '', site: new URL(finalUrl).hostname, description: '' },
+      images: [{ url: finalUrl, name, w: 0, h: 0 }]
+    });
+  }
+
+  const len = Number(response.headers.get('content-length') || 0);
+  if (len > 5 * 1024 * 1024) return fail(res, 413, '页面超过 5MB，暂不支持');
+  const html = (await response.text()).slice(0, 3 * 1024 * 1024);
+
+  const metas = {};
+  for (const m of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const a = parseTagAttrs(m[0]);
+    const key = String(a.property || a.name || '').toLowerCase();
+    if (key && a.content) metas[key] = a.content;
+  }
+  let title = metas['og:title'] || metas['twitter:title'] || '';
+  if (!title) {
+    const t = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+    if (t) title = decodeHtmlEntities(t[1]).replace(/\s+/g, ' ').trim();
+  }
+  const author = metas.author || metas['article:author'] || metas['og:article:author'] || '';
+  const site = metas['og:site_name'] || new URL(finalUrl).hostname;
+  const description = metas['og:description'] || metas.description || '';
+
+  const allowed = new Set(cfg.naming.allowedExt.map((x) => x.toLowerCase()));
+  const images = [];
+  const seen = new Set();
+  const push = (rawUrl, w, h) => {
+    if (!rawUrl || images.length >= 60) return;
+    let abs;
+    try { abs = new URL(String(rawUrl).trim(), finalUrl); } catch (e) { return; }
+    if (!['http:', 'https:'].includes(abs.protocol)) return;
+    if (isPrivateHost(abs.hostname)) return;
+    const href = abs.href;
+    if (seen.has(href)) return;
+    const ext = (path.extname(abs.pathname) || '').slice(1).toLowerCase();
+    if (ext && !allowed.has(ext)) return;
+    seen.add(href);
+    let name = '';
+    try { name = decodeURIComponent(abs.pathname.split('/').pop() || ''); } catch (e) { /* 保留默认名 */ }
+    images.push({ url: href, name: name || `image-${images.length + 1}`, w: Number(w) || 0, h: Number(h) || 0 });
+  };
+
+  // og:image / twitter:image 优先
+  for (const key of Object.keys(metas)) {
+    if (/^(og:image(?::secure_url)?|twitter:image|twitter:image:src)$/.test(key)) push(metas[key]);
+  }
+  // 页面里的 img：跳过明显的小图标；srcset 取最后一个（通常最大）
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
+    const a = parseTagAttrs(m[0]);
+    const w = Number(a.width) || 0;
+    const h = Number(a.height) || 0;
+    if (w && h && (w < 80 || h < 80)) continue;
+    let src = a.src || a['data-src'] || a['data-original'] || '';
+    if (a.srcset) {
+      const list = String(a.srcset).split(',').map((s) => s.trim().split(/\s+/)[0]).filter(Boolean);
+      if (list.length) src = list[list.length - 1];
+    }
+    push(src, w, h);
+  }
+
+  ok(res, {
+    page: { url: finalUrl, title, author, site, description },
+    images
+  });
 }));
 
 app.post('/api/import/folder', wrap(async (req, res) => {
@@ -957,6 +2084,7 @@ app.post('/api/import/folder', wrap(async (req, res) => {
     const { results, summary } = await withProcessLock(() =>
       uploader.processBatch(cfg, index, files, importOptions())
     );
+    await recordUploadMeta(results, {});
     await history.record(cfg, 'upload',
       `文件夹导入 ${candidates.length} 个：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
       { via: 'folder', dir });
@@ -1057,6 +2185,14 @@ app.post('/api/duplicates/keep-best', wrap(async (req, res) => {
     keep = requestedKeep;
   }
   if (!index.items[keep]) return fail(res, 400, '保留的图片不在索引中');
+  // 删除前把被删图的标签/作者/出处并入保留图（md5 稳定，后续压缩改名不受影响）
+  const keepMd5 = (index.items[keep] || {}).md5;
+  let metaMerged = 0;
+  for (const rel of group) {
+    if (rel === keep) continue;
+    if (metadata.mergeInto(keepMd5, (index.items[rel] || {}).md5)) metaMerged += 1;
+  }
+  if (metaMerged) { await metadata.save(); schedulePublishPublic(); }
   const keepOrientation = dedup.orientationOfItem({ rel: keep, ...index.items[keep] }, cfg);
 
   // 先把同组其他图片移入回收站
@@ -1085,8 +2221,32 @@ app.post('/api/duplicates/keep-best', wrap(async (req, res) => {
     keepOrientation,
     keepReason: manual ? 'manual' : (cropInfo ? 'crop' : 'rule'),
     cropRels: cropInfo ? cropInfo.cropRels : [],
-    keepPriority: dedup.keepPriorityOf(cfg)
+    keepPriority: dedup.keepPriorityOf(cfg),
+    metaMerged
   });
+}));
+
+/* ---------- 查重清理：人工删除后把唯一保留图压回组内最小序号 ---------- */
+
+app.post('/api/duplicates/compact', wrap(async (req, res) => {
+  const { group, keep } = req.body || {};
+  if (!Array.isArray(group) || group.length < 2) {
+    return fail(res, 400, '参数不完整：需要至少 2 张图片的 group 数组');
+  }
+  for (const rel of group) {
+    if (!safeJoinImage(cfg, rel)) return fail(res, 400, `非法路径：${rel}`);
+  }
+  const keepRel = String(keep || '').trim();
+  if (!keepRel || !group.includes(keepRel)) {
+    return fail(res, 400, '保留图片不在组内');
+  }
+  await getIndex();
+  if (!index.items[keepRel]) {
+    return fail(res, 404, '保留的图片不在索引中（可能已被移动或删除）');
+  }
+  const compact = await organize.compactKeptSequence(cfg, index, group, keepRel);
+  if (compact.renamed) await dedup.saveIndex(cfg, index);
+  ok(res, { compact });
 }));
 
 /* ---------- 查重清理：一键保留原图（当前所有组） ---------- */
@@ -1124,6 +2284,14 @@ app.post('/api/duplicates/keep-original-all', wrap(async (req, res) => {
   });
 
   // 所有组待删图片合并成一次回收站批次，便于一键撤销
+  let metaMerged = 0;
+  for (const plan of plans) {
+    const keepMd5 = (index.items[plan.keep] || {}).md5;
+    for (const rel of plan.toTrash) {
+      if (metadata.mergeInto(keepMd5, (index.items[rel] || {}).md5)) metaMerged += 1;
+    }
+  }
+  if (metaMerged) { await metadata.save(); schedulePublishPublic(); }
   const result = await storage.moveToTrash(cfg, plans.flatMap((p) => p.toTrash));
   const failedRels = new Set(result.moved.filter((m) => m.error).map((m) => m.rel));
   for (const m of result.moved) {
@@ -1163,7 +2331,8 @@ app.post('/api/duplicates/keep-original-all', wrap(async (req, res) => {
     kept: results.length,
     trashed: movedOk,
     failed: failedN,
-    trash: result
+    trash: result,
+    metaMerged
   });
 }));
 
@@ -1442,7 +2611,17 @@ app.get('/api/git/conflicts', wrap(async (req, res) => {
 
 app.post('/api/git/sync', wrap(async (req, res) => {
   if (cfg.git.enabled === false) return fail(res, 403, '同步功能已在配置中关闭');
+  // 作者/来源先写入 LTYpicture/attribution.json，再让 git add 把公开标注一起提交
+  const pub = await publishPublicAttribution();
   const result = await gitops.sync(cfg, { message: req.body && req.body.message });
+  if (Array.isArray(result.steps)) {
+    result.steps.unshift({
+      step: '公开标注',
+      ok: true,
+      detail: `${pub.count} 张作者/来源 → LTYpicture/attribution.json${pub.changed ? '' : '（无变化）'}`
+    });
+  }
+  result.publicAttribution = { count: pub.count, changed: pub.changed };
   await history.record(cfg, 'sync', `Git 同步${result.ok ? '成功' : '失败'}${result.detail ? '：' + String(result.detail).slice(0, 120) : ''}`);
   ok(res, result);
 }));
@@ -1486,7 +2665,10 @@ app.get(/^\/(?!api\/).*/, (req, res) => {
 (async () => {
   await ensureDirs();
   await cleanTmp(); // 清理上次异常退出可能遗留的上传暂存文件
+  await metadata.load(cfg); // 本地作者/出处标注（manager/.local/metadata.json）
   index = await dedup.loadIndex(cfg);
+  // 生成公开的作者/来源文件（作者/来源会随 Git 同步进入仓库）
+  schedulePublishPublic(800);
 
   // 缩略图缓存清理（异步、不阻塞启动）：删除超过保留期的孤儿缓存，防止 .cache 只增不减
   storage.cleanThumbCache(cfg).then((n) => {

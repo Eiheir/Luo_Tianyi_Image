@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -9,9 +10,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/format.dart';
 import '../core/paths.dart';
 import '../core/settings.dart';
+import '../data/favorites_store.dart';
 import '../data/manage_service.dart';
 import '../data/manifest.dart';
+import '../data/recent_store.dart';
 import '../providers.dart';
+import 'arrange_page.dart';
 import 'dedup_page.dart';
 import 'link_sheet.dart';
 import 'trash_page.dart';
@@ -28,6 +32,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   static const _pCategory = 'lty.filter.category';
   static const _pTheme = 'lty.filter.theme';
   static const _pFormat = 'lty.filter.format';
+  static const _pMinSize = 'lty.filter.minSize';
+  static const _pMinWidth = 'lty.filter.minWidth';
   static const _pSort = 'lty.filter.sort';
   static const _pColumns = 'lty.grid.columns';
 
@@ -36,13 +42,40 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   String _sort = 'numAsc';
   int _gridColumns = 3;
   bool _selectionMode = false;
+  bool _favoritesOnly = false;
   final Set<String> _selected = {};
   bool _busy = false;
+  bool _autoRefreshing = false;
+  DateTime? _lastStaleRefresh;
 
   @override
   void initState() {
     super.initState();
     _restorePrefs();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scheduleStaleRefresh();
+    });
+  }
+
+  void _scheduleStaleRefresh() {
+    if (!mounted || _autoRefreshing) return;
+    final manifest = ref.read(libraryProvider).valueOrNull;
+    if (manifest == null || !manifest.stale) return;
+    final now = DateTime.now();
+    if (_lastStaleRefresh != null &&
+        now.difference(_lastStaleRefresh!) < const Duration(seconds: 30)) {
+      return;
+    }
+    _lastStaleRefresh = now;
+    _autoRefreshing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        _autoRefreshing = false;
+        return;
+      }
+      await ref.read(libraryProvider.notifier).refresh(silent: true);
+      _autoRefreshing = false;
+    });
   }
 
   @override
@@ -59,6 +92,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       category: prefs.getString(_pCategory) ?? 'all',
       theme: prefs.getString(_pTheme) ?? '',
       format: prefs.getString(_pFormat) ?? '',
+      minSize: prefs.getInt(_pMinSize) ?? 0,
+      minWidth: prefs.getInt(_pMinWidth) ?? 0,
     );
     ref.read(libraryFilterProvider.notifier).state = filter;
     var sort = prefs.getString(_pSort) ?? 'numAsc';
@@ -81,6 +116,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     await prefs.setString(_pCategory, filter.category);
     await prefs.setString(_pTheme, filter.theme);
     await prefs.setString(_pFormat, filter.format);
+    await prefs.setInt(_pMinSize, filter.minSize);
+    await prefs.setInt(_pMinWidth, filter.minWidth);
   }
 
   void _scrollToTop() {
@@ -158,6 +195,89 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     if (selected != null && mounted) _setSort(selected);
   }
 
+  Future<void> _showAdvancedFilters(LibraryFilter filter) async {
+    var minSize = filter.minSize;
+    var minWidth = filter.minWidth;
+    final result = await showModalBottomSheet<LibraryFilter>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('筛选',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 14),
+                const Text('最小体积', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final (label, value) in const [
+                      ('全部', 0),
+                      ('≥ 1 MB', 1024 * 1024),
+                      ('≥ 5 MB', 5 * 1024 * 1024),
+                      ('≥ 10 MB', 10 * 1024 * 1024),
+                    ])
+                      ChoiceChip(
+                        label: Text(label),
+                        selected: minSize == value,
+                        onSelected: (_) => setSheet(() => minSize = value),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                const Text('最小宽度', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final (label, value) in const [
+                      ('全部', 0),
+                      ('≥ 1920 px', 1920),
+                      ('≥ 2560 px', 2560),
+                      ('≥ 3840 px', 3840),
+                    ])
+                      ChoiceChip(
+                        label: Text(label),
+                        selected: minWidth == value,
+                        onSelected: (_) => setSheet(() => minWidth = value),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: () => setSheet(() {
+                        minSize = 0;
+                        minWidth = 0;
+                      }),
+                      child: const Text('重置'),
+                    ),
+                    const Spacer(),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(
+                        context,
+                        filter.copyWith(minSize: minSize, minWidth: minWidth),
+                      ),
+                      child: const Text('应用'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (result != null && mounted) _setFilter(result);
+  }
+
   static const _order = {
     'heng': 0,
     'shu': 1,
@@ -184,7 +304,11 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     return a.name.compareTo(b.name);
   }
 
-  List<RemoteImage> _filtered(List<RemoteImage> all, LibraryFilter filter) {
+  List<RemoteImage> _filtered(
+    List<RemoteImage> all,
+    LibraryFilter filter,
+    Set<String> favorites,
+  ) {
     final kw = _searchCtrl.text.trim().toLowerCase();
     final list = all.where((i) {
       if (filter.category != 'all' && i.category != filter.category) return false;
@@ -194,6 +318,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         return false;
       }
       if (filter.format.isNotEmpty && i.format != filter.format) return false;
+      if (filter.minSize > 0 && i.size < filter.minSize) return false;
+      if (filter.minWidth > 0 && i.width < filter.minWidth) return false;
+      if (_favoritesOnly && !favorites.contains(i.localKey)) return false;
       if (kw.isEmpty) return true;
       return i.rel.toLowerCase().contains(kw) || i.name.toLowerCase().contains(kw);
     }).toList();
@@ -248,9 +375,11 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   }
 
   Future<void> _refresh() async {
-    await ref.read(libraryProvider.notifier).refresh();
-    final err = ref.read(libraryProvider).error;
-    if (err != null && mounted) _toast('刷新失败：$err');
+    await ref.read(libraryProvider.notifier).refresh(force: true);
+    final manifest = ref.read(libraryProvider).valueOrNull;
+    if (manifest?.stale == true && mounted) {
+      _toast('刷新失败，仍在显示离线缓存');
+    }
   }
 
   void _toast(String text) {
@@ -260,8 +389,139 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   void _clearFilters() {
     _searchCtrl.clear();
     ref.read(libraryFilterProvider.notifier).state = const LibraryFilter();
-    setState(() => _selected.clear());
+    setState(() {
+      _selected.clear();
+      _favoritesOnly = false;
+    });
     _scrollToTop();
+  }
+
+  String? _currentDir(LibraryFilter filter) {
+    switch (filter.category) {
+      case 'heng':
+      case 'shu':
+      case 'avatar':
+      case 'temporary':
+        return dirForCategory(filter.category);
+      case 'emoticon':
+        if (filter.theme.isNotEmpty) {
+          return dirForCategory('emoticon', theme: filter.theme);
+        }
+        return null;
+      default:
+        return null;
+    }
+  }
+
+  void _openRandom(List<RemoteImage> list) {
+    if (list.isEmpty) {
+      _toast('当前筛选没有图片');
+      return;
+    }
+    final shuffled = List<RemoteImage>.of(list)..shuffle(Random());
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => ViewerPage(images: shuffled, initialIndex: 0),
+    ));
+  }
+
+  void _showRecent(List<RemoteImage> all) {
+    final entries = ref.read(recentProvider).valueOrNull ?? const <RecentEntry>[];
+    if (entries.isEmpty) {
+      _toast('还没有浏览记录');
+      return;
+    }
+    final settings = ref.read(settingsProvider).valueOrNull;
+    if (settings == null) return;
+    final byKey = <String, RemoteImage>{
+      for (final i in all) i.localKey: i,
+    };
+    final images = <RemoteImage>[];
+    final times = <DateTime>[];
+    for (final entry in entries) {
+      final image = byKey[entry.key] ?? byKey['rel:${entry.rel}'];
+      if (image == null) continue;
+      images.add(image);
+      times.add(entry.viewedAt);
+    }
+    if (images.isEmpty) {
+      _toast('最近浏览的图片已不在图库');
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(context).size.height * 0.68,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text('最近浏览',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        ref.read(recentProvider.notifier).clear();
+                        Navigator.pop(context);
+                      },
+                      child: const Text('清空'),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: images.length,
+                  itemBuilder: (context, index) {
+                    final image = images[index];
+                    return ListTile(
+                      leading: ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: CachedNetworkImage(
+                          imageUrl: image.thumbUrl(settings.cdnBase),
+                          width: 46,
+                          height: 46,
+                          fit: BoxFit.cover,
+                          errorWidget: (_, _, _) => Container(
+                            width: 46,
+                            height: 46,
+                            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                            child: const Icon(Icons.broken_image_outlined, size: 18),
+                          ),
+                        ),
+                      ),
+                      title: Text(image.name,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(
+                        '${image.rel} · ${fmtRelative(times[index])}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.of(this.context).push(MaterialPageRoute(
+                          builder: (_) => ViewerPage(
+                            images: images,
+                            initialIndex: index,
+                          ),
+                        ));
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _toggleSelect(String rel) {
@@ -347,7 +607,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           height: old.height,
           thumb: raw,
           large: raw,
-          hash: 'pending-cdn',
+          hash: old.hash,
+          pending: true,
+          pendingFromRel: old.rel,
           repoPathOverride: '${settings.imageRoot}/$newRel',
         ));
       }
@@ -402,13 +664,19 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final settings = settingsAsync.valueOrNull;
     final all = libAsync.valueOrNull?.images ?? const <RemoteImage>[];
     final filter = ref.watch(libraryFilterProvider);
+    final favorites =
+        ref.watch(favoritesProvider).valueOrNull ?? const <String>{};
     ref.listen<LibraryFilter>(libraryFilterProvider, (_, next) {
       unawaited(_persistFilter(next));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollToTop();
       });
     });
-    final filtered = _filtered(all, filter);
+    ref.listen<AsyncValue<RemoteManifest>>(libraryProvider, (_, next) {
+      final manifest = next.valueOrNull;
+      if (manifest != null && manifest.stale) _scheduleStaleRefresh();
+    });
+    final filtered = _filtered(all, filter, favorites);
     final counts = _counts(all);
     final formats = all
         .map((i) => i.format)
@@ -416,7 +684,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         .toSet()
         .toList()
       ..sort();
-    final hasFilter = _searchCtrl.text.trim().isNotEmpty || filter.isActive;
+    final hasFilter =
+        _searchCtrl.text.trim().isNotEmpty || filter.isActive || _favoritesOnly;
     final cross = _gridColumns.clamp(2, 4);
     final active = ref.watch(tabIndexProvider) == 0;
     final selecting = _selectionMode || _selected.isNotEmpty;
@@ -437,7 +706,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   Text(
                     libAsync.valueOrNull == null
                         ? '远程图库'
-                        : '远程 · ${all.length} 张${libAsync.valueOrNull!.source == 'optimistic' ? ' · 待清单同步' : ''}',
+                        : '远程 · ${all.length} 张'
+                            '${libAsync.valueOrNull!.stale ? ' · 离线缓存' : ''}'
+                            '${libAsync.valueOrNull!.source == 'optimistic' ? ' · 待清单同步' : ''}',
                     style: const TextStyle(
                         fontSize: 11, fontWeight: FontWeight.w400, color: Colors.grey),
                   ),
@@ -467,20 +738,69 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   onPressed: () => setState(() => _selectionMode = true),
                   icon: const Icon(Icons.check_box_outlined),
                 ),
+                IconButton(
+                  tooltip: _favoritesOnly ? '显示全部' : '只看收藏',
+                  onPressed: () {
+                    setState(() => _favoritesOnly = !_favoritesOnly);
+                    _scrollToTop();
+                  },
+                  icon: Badge(
+                    isLabelVisible: favorites.isNotEmpty,
+                    label: Text('${favorites.length}'),
+                    child: Icon(
+                      _favoritesOnly
+                          ? Icons.favorite_rounded
+                          : Icons.favorite_border_rounded,
+                    ),
+                  ),
+                ),
                 PopupMenuButton<String>(
                   tooltip: '更多',
                   onSelected: (v) {
-                    if (v == 'dedup' && all.isNotEmpty) {
-                      Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => DedupPage(images: all),
-                      ));
-                    } else if (v == 'trash' && settings != null) {
-                      Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => const TrashPage(),
-                      ));
+                    switch (v) {
+                      case 'dedup':
+                        if (all.isNotEmpty) {
+                          Navigator.of(context).push(MaterialPageRoute(
+                            builder: (_) => DedupPage(images: all),
+                          ));
+                        }
+                        break;
+                      case 'trash':
+                        if (settings != null) {
+                          Navigator.of(context).push(MaterialPageRoute(
+                            builder: (_) => const TrashPage(),
+                          ));
+                        }
+                        break;
+                      case 'recent':
+                        _showRecent(all);
+                        break;
+                      case 'random':
+                        _openRandom(filtered);
+                        break;
+                      case 'renumber':
+                        Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) => ArrangePage.renumber(
+                            currentDir: _currentDir(filter),
+                          ),
+                        ));
+                        break;
+                      case 'reorder':
+                        Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) => ArrangePage.reorder(
+                            dirRel: _currentDir(filter),
+                          ),
+                        ));
+                        break;
                     }
                   },
                   itemBuilder: (context) => const [
+                    PopupMenuItem(value: 'recent', child: Text('最近浏览')),
+                    PopupMenuItem(value: 'random', child: Text('随机看看')),
+                    PopupMenuDivider(),
+                    PopupMenuItem(value: 'renumber', child: Text('编号规整')),
+                    PopupMenuItem(value: 'reorder', child: Text('手动排序')),
+                    PopupMenuDivider(),
                     PopupMenuItem(value: 'dedup', child: Text('查重扫描')),
                     PopupMenuItem(value: 'trash', child: Text('远程回收站')),
                   ],
@@ -629,6 +949,15 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       PopupMenuItem(value: f, child: Text(formatShort(f))),
                   ],
                 ),
+                IconButton(
+                  tooltip: '体积 / 宽度筛选',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _showAdvancedFilters(filter),
+                  icon: Badge(
+                    isLabelVisible: filter.minSize > 0 || filter.minWidth > 0,
+                    child: const Icon(Icons.tune_rounded, size: 18),
+                  ),
+                ),
                 TextButton.icon(
                   onPressed: _showSortSheet,
                   icon: const Icon(Icons.swap_vert_rounded, size: 17),
@@ -694,7 +1023,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     }
     if (filtered.isEmpty) {
       final filter = ref.watch(libraryFilterProvider);
-      final hasFilter = _searchCtrl.text.trim().isNotEmpty || filter.isActive;
+      final hasFilter =
+        _searchCtrl.text.trim().isNotEmpty || filter.isActive || _favoritesOnly;
       return RefreshIndicator(
         onRefresh: _refresh,
         child: ListView(
@@ -931,7 +1261,7 @@ class _GalleryThumbState extends State<_GalleryThumb> {
   String get _baseUrl {
     final thumb = widget.image.thumb;
     if (thumb.startsWith('http://') || thumb.startsWith('https://')) return thumb;
-    if (thumb.isNotEmpty) return '${widget.settings.cdnBase}/$thumb';
+    if (thumb.isNotEmpty) return widget.image.thumbUrl(widget.settings.cdnBase);
     if (widget.image.size > 0 && widget.image.size <= 512 * 1024) {
       return widget.image.originalUrl(widget.settings.cdnBase);
     }

@@ -2197,6 +2197,7 @@ function findDuplicateGroups(index, threshold, muted = new Set(), opts = {}) {
 module.exports = {
   md5Of, dhashOf, hammingDistance,
   loadIndex, saveIndex, scanLibrary, reconcileScan, setIndexItem, deleteIndexItem, walkImages,
+  refreshItem,
   compareAgainstLibrary, findDuplicateGroups, extSetOf,
   orientationOf, orientationOfItem, keepPriorityOf, pickKeep,
   cropHashesOf, cropDistanceOf, nccCropMatch, nccScore, profileCorr, CROP_VERSION,

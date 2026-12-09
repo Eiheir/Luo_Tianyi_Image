@@ -146,6 +146,8 @@ function loadConfig() {
     tmpDir: path.join(cacheDir, 'tmp'),        // 上传暂存
     thumbDir: path.join(cacheDir, 'thumbs'),   // 缩略图缓存
     indexFile: path.join(cacheDir, 'index.json'), // 图片索引缓存
+    localDir: path.join(DATA_ROOT, '.local'),    // 本地标注等非缓存数据（已 gitignore）
+    metaFile: path.join(DATA_ROOT, '.local', 'metadata.json'), // 作者/出处标注
     ignoreFile: path.join(cacheDir, 'dedup-ignore.json'), // 查重手动忽略对（"疑似相似"但用户不想归组的图片对）
     logDir: path.join(cacheDir, 'logs'),       // 错误日志
     trashDir: path.join(DATA_ROOT, '.trash')   // 回收站（软删除，可恢复）

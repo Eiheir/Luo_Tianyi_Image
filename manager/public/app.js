@@ -241,12 +241,362 @@ async function copyText(text) {
 }
 
 function downloadText(filename, text) {
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  downloadFile(filename, text);
+}
+
+function downloadFile(filename, text, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([text], { type: mime });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}
+
+/* ---------------- 分享 / 导出 ---------------- */
+
+let sharePaths = [];
+
+function shareDateKey() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+}
+
+function shareRels() {
+  const selected = selRels();
+  return (selected.length ? selected : state.lib.map((r) => r.rel)).slice(0, 300);
+}
+
+async function refreshSharePreview() {
+  if (!sharePaths.length) return;
+  const format = $('shareFormat').value;
+  const r = await api('/api/links/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths: sharePaths, linkType: state.linkType, format })
+  });
+  $('shareText').value = r.text || '';
+  $('shareNote').textContent = `共 ${r.count} 张 · ${state.linkType} 链接`;
+}
+
+async function openSharePanel() {
+  sharePaths = shareRels();
+  if (!sharePaths.length) return toast('没有可分享的图片', 'warn');
+  const selectedN = selRels().length;
+  $('shareMeta').textContent = selectedN
+    ? `已选 ${sharePaths.length} 张` : `当前筛选 ${sharePaths.length} 张`;
+  if (!$('sharePageTitle').value.trim()) {
+    $('sharePageTitle').value = `洛佬の美图 · ${new Date().toLocaleDateString('zh-CN')}`;
+  }
+  openModal('sharePanel');
+  try { await refreshSharePreview(); }
+  catch (e) { toast(`生成预览失败：${e.message}`, 'err'); }
+}
+
+function buildSharePage(rows, title) {
+  const items = rows.map((row) => {
+    const rel = String(row.path || '').replace(/^LTYpicture\//, '');
+    return {
+      url: row.url,
+      name: row.name || rel.split('/').pop(),
+      alt: state.alts[rel] || row.name || ''
+    };
+  });
+  const urls = JSON.stringify(items.map((it) => it.url)).replace(/</g, '\\u003c');
+  const cards = items.map((it, i) => `<figure class="card">
+      <img src="${escapeHtml(it.url)}" alt="${escapeHtml(it.alt)}" loading="lazy" data-i="${i}" />
+      <figcaption>${escapeHtml(it.name)}</figcaption>
+    </figure>`).join('');
+  const safeTitle = escapeHtml(title);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${safeTitle}</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 20px 60px; background: #0f1219; color: #e7eaf1; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; }
+  .meta { margin: 0 0 22px; color: #9aa3b5; font-size: 12.5px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+  .card { margin: 0; border: 1px solid rgba(255,255,255,.08); border-radius: 12px; overflow: hidden; background: #171b24; cursor: zoom-in; }
+  .card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #0b0e14; }
+  .card figcaption { padding: 8px 10px; font-size: 12px; color: #b8c0d0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lb { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(6,8,12,.94); z-index: 9; }
+  .lb[hidden] { display: none; }
+  .lb img { max-width: 94vw; max-height: 90vh; object-fit: contain; }
+  .lb button { position: absolute; border: 1px solid rgba(255,255,255,.22); background: rgba(255,255,255,.08); color: #fff; border-radius: 8px; font-size: 24px; line-height: 1; padding: 8px 14px; cursor: pointer; }
+  .lb .prev { left: 16px; } .lb .next { right: 16px; } .lb .close { top: 14px; right: 16px; font-size: 18px; }
+  .lb .cap { position: absolute; bottom: 18px; left: 0; right: 0; text-align: center; font-size: 12.5px; color: #b8c0d0; }
+</style>
+</head>
+<body>
+<h1>${safeTitle}</h1>
+<p class="meta">共 ${items.length} 张 · 生成于 ${new Date().toLocaleString('zh-CN')}</p>
+<div class="grid">${cards}</div>
+<div class="lb" id="lb" hidden>
+  <img id="lbImg" alt="" />
+  <button type="button" class="prev" id="lbPrev" aria-label="上一张">‹</button>
+  <button type="button" class="next" id="lbNext" aria-label="下一张">›</button>
+  <button type="button" class="close" id="lbClose" aria-label="关闭">✕</button>
+  <div class="cap" id="lbCap"></div>
+</div>
+<script>
+(function () {
+  var urls = ${urls};
+  var names = ${JSON.stringify(items.map((it) => it.name)).replace(/</g, '\\u003c')};
+  var lb = document.getElementById('lb');
+  var img = document.getElementById('lbImg');
+  var cap = document.getElementById('lbCap');
+  var cur = 0;
+  function show(i) {
+    cur = (i + urls.length) % urls.length;
+    img.src = urls[cur];
+    cap.textContent = (cur + 1) + ' / ' + urls.length + ' · ' + names[cur];
+    lb.hidden = false;
+  }
+  document.querySelectorAll('.card img').forEach(function (el) {
+    el.addEventListener('click', function () { show(Number(el.dataset.i) || 0); });
+  });
+  document.getElementById('lbPrev').addEventListener('click', function () { show(cur - 1); });
+  document.getElementById('lbNext').addEventListener('click', function () { show(cur + 1); });
+  document.getElementById('lbClose').addEventListener('click', function () { lb.hidden = true; });
+  lb.addEventListener('click', function (e) { if (e.target === lb) lb.hidden = true; });
+  document.addEventListener('keydown', function (e) {
+    if (lb.hidden) return;
+    if (e.key === 'Escape') lb.hidden = true;
+    else if (e.key === 'ArrowLeft') show(cur - 1);
+    else if (e.key === 'ArrowRight') show(cur + 1);
+  });
+})();
+</script>
+</body>
+</html>`;
+}
+
+if ($('btnShareSel')) $('btnShareSel').addEventListener('click', openSharePanel);
+if ($('shareFormat')) {
+  $('shareFormat').addEventListener('change', () => {
+    refreshSharePreview().catch((e) => toast(`生成预览失败：${e.message}`, 'err'));
+  });
+}
+if ($('btnShareCopy')) {
+  $('btnShareCopy').addEventListener('click', async () => {
+    const text = $('shareText').value;
+    if (!text) return toast('没有可复制的内容', 'warn');
+    try { await copyText(text); toast('已复制到剪贴板', 'ok'); }
+    catch (e) { toast(e.message, 'err'); }
+  });
+}
+if ($('btnShareDownload')) {
+  $('btnShareDownload').addEventListener('click', () => {
+    const fmt = $('shareFormat').value;
+    const ext = { markdown: 'md', html: 'html', bbcode: 'txt', txt: 'txt' }[fmt] || 'txt';
+    downloadFile(`share-${shareDateKey()}.${ext}`, $('shareText').value,
+      fmt === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8');
+  });
+}
+if ($('btnSharePage')) {
+  $('btnSharePage').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/links/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: sharePaths, linkType: state.linkType, format: 'json' })
+      });
+      const rows = JSON.parse(r.text || '[]');
+      if (!rows.length) return toast('没有可生成的图片', 'warn');
+      const title = ($('sharePageTitle').value.trim() || '洛佬の美图').slice(0, 80);
+      downloadFile(`share-${shareDateKey()}.html`, buildSharePage(rows, title), 'text/html;charset=utf-8');
+      toast(`已生成分享页（${rows.length} 张）`, 'ok');
+    } catch (e) {
+      toast(`生成分享页失败：${e.message}`, 'err');
+    }
+  });
+}
+
+/* ---------------- 维护中心 ---------------- */
+
+function maintTime(ms) {
+  const d = new Date(Number(ms) || 0);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+
+function renderMaintenanceReport(rep, backups) {
+  const card = (k, v, s = '') => `<div class="maint-card"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
+  const meta = rep.metadata || {};
+  const cov = meta.coverage || {};
+  const pub = rep.publicAttribution;
+  $('maintGrid').innerHTML = [
+    card('图片索引', `${rep.images} 张`),
+    card('回收站', `${rep.trash.files} 个`, `${rep.trash.batches} 个批次 · ${fmtSize(rep.trash.size)}`),
+    card('缩略图缓存', `${rep.thumbs.files} 个`, fmtSize(rep.thumbs.size)),
+    card('颜色缓存', `${rep.colors.current} / ${rep.colors.entries}`, `算法 v${rep.colors.version}`),
+    card('元数据', `${meta.entries || 0} 条`, `孤立 ${meta.orphan || 0} 条 · 已标注 ${cov.tagged || 0}/${cov.total || rep.images}`),
+    card('公开标注', pub ? `${pub.count} 张` : '未生成', pub ? `${fmtSize(pub.size)} · ${maintTime(Date.parse(pub.updatedAt))}` : '同步时自动生成')
+  ].join('');
+  const rows = backups || [];
+  $('maintBackups').innerHTML = rows.length
+    ? rows.map((b) => `<div class="maint-backup-row">
+        <span class="name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+        <span class="muted">${fmtSize(b.size)} · ${maintTime(b.mtime)}</span>
+        <button class="btn small ghost" type="button" data-restore="${escapeHtml(b.name)}">恢复</button>
+      </div>`).join('')
+    : '<div class="muted" style="padding:16px 4px">还没有备份；每天首次写入元数据时会自动生成。</div>';
+}
+
+async function loadMaintenance() {
+  $('maintGrid').innerHTML = '<div class="muted">正在读取…</div>';
+  const [rep, backups] = await Promise.all([
+    api('/api/maintenance/report'),
+    api('/api/meta/backups')
+  ]);
+  renderMaintenanceReport(rep, (backups && backups.items) || []);
+  $('maintHint').textContent = '缓存目录：' + (rep.cacheDir || '');
+}
+
+async function openMaintenance() {
+  openModal('maintenancePanel');
+  try { await loadMaintenance(); }
+  catch (e) { toast(`读取维护信息失败：${e.message}`, 'err'); }
+}
+
+async function maintRun(btn, fn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '处理中…';
+  try { await fn(); }
+  catch (e) { toast(e.message, 'err'); }
+  finally {
+    btn.disabled = false;
+    btn.textContent = label;
+    await loadMaintenance().catch(() => {});
+  }
+}
+
+if ($('btnMaintenance')) $('btnMaintenance').addEventListener('click', openMaintenance);
+if ($('btnMaintReindex')) {
+  $('btnMaintReindex').addEventListener('click', (e) => maintRun(e.currentTarget, async () => {
+    const r = await api('/api/maintenance/reindex', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    toast(`索引已重建：${r.images} 张`, 'ok');
+  }));
+}
+if ($('btnMaintThumbs')) {
+  $('btnMaintThumbs').addEventListener('click', (e) => maintRun(e.currentTarget, async () => {
+    const r = await api('/api/maintenance/clean-thumbs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 30 }) });
+    toast(`已清理 ${r.removed} 个缩略图缓存`, 'ok');
+  }));
+}
+if ($('btnMaintTrash')) {
+  $('btnMaintTrash').addEventListener('click', async (e) => {
+    const ok = await confirmDialog({
+      title: '清空回收站',
+      message: '彻底删除回收站里的全部文件？',
+      detail: '删除后无法恢复；此操作只影响已移入回收站的图片。',
+      okText: '彻底删除',
+      danger: true
+    });
+    if (!ok) return;
+    maintRun(e.currentTarget, async () => {
+      const r = await api('/api/maintenance/purge-trash', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      toast(`已清空 ${r.batches} 个批次，删除 ${r.removed} 个文件`, 'ok');
+      await refreshLibrary();
+    });
+  });
+}
+if ($('btnMaintPublish')) {
+  $('btnMaintPublish').addEventListener('click', (e) => maintRun(e.currentTarget, async () => {
+    const r = await api('/api/meta/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    toast(`公开标注已更新：${r.count} 张${r.changed ? '' : '（内容无变化）'}`, 'ok');
+  }));
+}
+if ($('maintBackups')) {
+  $('maintBackups').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-restore]');
+    if (!btn) return;
+    const name = btn.dataset.restore;
+    const ok = await confirmDialog({
+      title: '恢复元数据备份',
+      message: `用「${name}」覆盖当前元数据？`,
+      detail: '恢复前会自动把当前数据保存为一份 before-restore 快照，可再次恢复。',
+      okText: '恢复',
+      danger: true
+    });
+    if (!ok) return;
+    await maintRun(btn, async () => {
+      await api('/api/meta/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      toast('元数据已恢复', 'ok');
+      await refreshLibrary();
+    });
+  });
+}
+
+/* ---------------- 随机图 API 面板 ---------------- */
+
+function randomApiPath(dir) {
+  return dir ? `/api/random/${dir.split('/').map(encodeURIComponent).join('/')}` : '/api/random';
+}
+
+function randomApiRows() {
+  const counts = new Map();
+  for (const r of state.libAll) {
+    const parts = String(r.rel).split('/');
+    parts.pop();
+    for (let i = 1; i <= parts.length; i += 1) {
+      const d = parts.slice(0, i).join('/');
+      counts.set(d, (counts.get(d) || 0) + 1);
+    }
+  }
+  const dirs = [...counts.entries()]
+    .map(([dir, count]) => ({ dir, count }))
+    .sort((a, b) => a.dir.localeCompare(b.dir));
+  return [{ dir: '', count: state.libAll.length, root: true }, ...dirs];
+}
+
+function renderRandomApiList() {
+  const all = randomApiRows();
+  const kw = ($('randomApiSearch').value || '').trim().toLowerCase();
+  const rows = all.filter((x) => !kw || x.dir.toLowerCase().includes(kw));
+  $('randomApiMeta').textContent = `共 ${all.length} 个接口`;
+  $('randomApiHint').textContent = `共 ${all.length} 个目录接口 · 复制的是当前访问地址`;
+  $('randomApiList').innerHTML = rows.map((x) => {
+    const path = randomApiPath(x.dir);
+    const depth = x.dir ? x.dir.split('/').length - 1 : 0;
+    const name = x.root ? '全部图片' : x.dir.split('/').pop();
+    return `<div class="random-api-row" style="padding-left:${4 + depth * 16}px">
+      <span class="name" title="${escapeHtml(x.dir || '全库')}">${escapeHtml(name)}</span>
+      <span class="count">${x.count} 张</span>
+      <span class="path" title="${escapeHtml(path)}">${escapeHtml(path)}</span>
+      <span class="actions">
+        <button class="btn small ghost" type="button" data-random-copy="${escapeHtml(path)}">复制</button>
+        <a class="btn small ghost" href="${escapeHtml(path)}?redirect=1" target="_blank" rel="noopener">打开</a>
+      </span>
+    </div>`;
+  }).join('') || '<div class="muted" style="padding:20px 4px">没有匹配的目录</div>';
+}
+
+async function openRandomApiPanel() {
+  if (!state.libAll.length) {
+    try { await refreshLibrary(); } catch (e) { return toast(e.message, 'err'); }
+  }
+  renderRandomApiList();
+  openModal('randomApiPanel');
+}
+
+if ($('btnRandomApi')) $('btnRandomApi').addEventListener('click', openRandomApiPanel);
+if ($('randomApiSearch')) $('randomApiSearch').addEventListener('input', renderRandomApiList);
+if ($('randomApiList')) {
+  $('randomApiList').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-random-copy]');
+    if (!btn) return;
+    try {
+      await copyText(location.origin + btn.dataset.randomCopy);
+      toast('已复制随机图 API 地址', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
 }
 
 /* ---------------- 弹窗控制器 ---------------- */
@@ -258,14 +608,34 @@ const modalFocusMap = new Map();
 function syncOverlayLock() {
   const anyModal = [...document.querySelectorAll('.modal')].some((m) => !m.hidden);
   const lightboxOpen = !$('lightbox').hidden;
-  document.body.classList.toggle('overlay-open', anyModal || lightboxOpen);
+  const previewEl = $('queuePreview');
+  const previewOpen = !!previewEl && !previewEl.hidden;
+  document.body.classList.toggle('overlay-open', anyModal || lightboxOpen || previewOpen);
 }
+
+/** 让刚打开的浮层（灯箱或弹窗）压在最上层：弹窗默认 z-index 低于灯箱，从灯箱里打开的面板会被挡住 */
+function raiseOverlay(el) {
+  if (!el || el.hidden) return;
+  const others = [...document.querySelectorAll('.modal')].filter((m) => m !== el && !m.hidden);
+  const lb = $('lightbox');
+  if (lb && lb !== el && !lb.hidden) others.push(lb);
+  const maxZ = others.reduce((max, o) => {
+    const z = parseInt(getComputedStyle(o).zIndex, 10);
+    return Number.isFinite(z) ? Math.max(max, z) : max;
+  }, 0);
+  const curZ = parseInt(getComputedStyle(el).zIndex, 10) || 0;
+  if (curZ <= maxZ) el.style.zIndex = String(maxZ + 1);
+}
+
+/** Esc 触发的 history.back() 在等待 popstate；据此区分“用户主动后退”和“关闭浮层” */
+let overlayBackPending = null;
 
 function openModal(id, opts = {}) {
   const el = $(id);
   if (!el || !el.hidden) return;
   if (!modalFocusMap.has(id)) modalFocusMap.set(id, document.activeElement);
   el.hidden = false;
+  raiseOverlay(el);
   syncOverlayLock();
   if (!opts.skipHistory) {
     const base = history.state && typeof history.state === 'object' ? history.state : {};
@@ -295,6 +665,11 @@ function closeModal(id, force = false, skipHistory = false) {
     return;
   }
   if (!force && !skipHistory && history.state && history.state.ltiModal === id) {
+    // 已经有一次后退在等 popstate 时忽略重复 Esc，避免连按两次跳过上一层历史
+    if (overlayBackPending && overlayBackPending.type === 'modal' && overlayBackPending.id === id) return;
+    const pending = { type: 'modal', id };
+    overlayBackPending = pending;
+    setTimeout(() => { if (overlayBackPending === pending) overlayBackPending = null; }, 1000);
     history.back();
     return;
   }
@@ -405,6 +780,11 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch (e) { /* 忽略隐私模式限制 */ }
 }
 
+// 标签/Alt 已迁移到服务端（metadata.json）；旧 localStorage 只在首次迁移时读取
+const legacyTagAlt = (() => {
+  try { return localStorage.getItem('lti.metaServer') !== '1'; } catch (e) { return true; }
+})();
+
 const state = {
   cfg: null,
   linkType: 'jsdelivr',
@@ -429,25 +809,28 @@ const state = {
   minSize: 0,
   minWidth: 0,
   colorFilter: '',
+  colorCombo: { include: [], exclude: [], mode: 'any' },
   colorMap: new Map(),
+  colorBuckets: new Map(),
+  colorSets: new Map(),
   colorTried: new Set(),
   colorAnalyzing: false,
   colorDone: 0,
   colorTotal: 0,
   month: '',
   sort: 'numAsc',
-  tags: (() => {
+  tags: legacyTagAlt ? (() => {
     try {
       const obj = JSON.parse(readStorage('lti.tags', '{}'));
       return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
     } catch (e) { return {}; }
-  })(),
-  alts: (() => {
+  })() : {},
+  alts: legacyTagAlt ? (() => {
     try {
       const obj = JSON.parse(readStorage('lti.alts', '{}'));
       return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
     } catch (e) { return {}; }
-  })(),
+  })() : {},
   collections: (() => {
     try {
       const arr = JSON.parse(readStorage('lti.collections', '[]'));
@@ -455,6 +838,7 @@ const state = {
     } catch (e) { return []; }
   })(),
   tagFilter: '',
+  metaFilter: '',
   grouped: readStorage('lti.grouped', '0') === '1',
   viewMode: readStorage('lti.viewMode', 'cover'),
   pageLimit: PAGE_SIZE,
@@ -550,7 +934,13 @@ function syncUrlState(mode = 'replace') {
   else history.replaceState(base, '', next);
 }
 
-async function applyUrlState() {
+async function applyUrlState(opts = {}) {
+  // Esc/关闭按钮自己发起的后退：UI 已经按目标状态关闭，不再用旧 URL 反向覆盖
+  // （例如时间线/筛选方案在弹窗里改了筛选，关闭后应保留新筛选）
+  if (opts.skipOverlays) {
+    urlInitialized = true;
+    return;
+  }
   urlSuppress = true;
   try {
     const p = new URL(location.href).searchParams;
@@ -623,7 +1013,17 @@ async function applyUrlState() {
 }
 
 window.addEventListener('popstate', () => {
-  applyUrlState().catch((e) => toast(e.message, 'err'));
+  const pending = overlayBackPending;
+  overlayBackPending = null;
+  if (pending) {
+    // Esc / 关闭按钮自己发起的后退：直接关掉对应的浮层，再清理 URL，
+    // 避免目标历史条目里残留的 img=… 把灯箱又打开
+    if (pending.type === 'modal') closeModal(pending.id, true, true);
+    else if (pending.type === 'lightbox') closeLightbox(true, true);
+  }
+  applyUrlState({ skipOverlays: !!pending })
+    .then(() => { if (pending) syncUrlState('replace'); })
+    .catch((e) => toast(e.message, 'err'));
 });
 
 function updateTabA11y(view) {
@@ -802,7 +1202,7 @@ function addFiles(fileList) {
 
   const wasEmpty = state.queue.length === 0;
   let added = 0, skipped = 0, oversize = 0;
-  const pendingCount = () => state.queue.filter((it) => !it.done).length;
+  const pendingCount = () => state.queue.filter((it) => !it.done && !it.remote).length;
   for (const f of fileList) {
     if (!isImageFile(f)) { skipped += 1; continue; }
     if (f.size > maxBytes) { oversize += 1; continue; }
@@ -860,7 +1260,7 @@ $('optQuality').addEventListener('input', () => { $('qualityVal').textContent = 
 // 剪贴板粘贴上传
 document.addEventListener('paste', (e) => {
   if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
-  if (!$('lightbox').hidden) return;
+  if (!$('lightbox').hidden || !$('queuePreview').hidden) return;
   if ([...document.querySelectorAll('.modal')].some((m) => !m.hidden)) return;
   const files = [...(e.clipboardData ? e.clipboardData.files : [])];
   if (!files.length) return;
@@ -874,6 +1274,7 @@ document.addEventListener('paste', (e) => {
 /* ---------------- 上传队列渲染 ---------------- */
 
 function queueStatusTag(item) {
+  if (item.importing) return '<span class="tag">导入中</span>';
   if (!item.done) return '<span class="tag">待上传</span>';
   const r = item.result || {};
   if (r.status === 'ok') return `<span class="tag ok">已归档 ${escapeHtml(r.assignedName || '')}</span>`;
@@ -885,13 +1286,16 @@ function queueItemInner(item, i) {
   const r = item.result || null;
   const statusTag = queueStatusTag(item);
   const catTag = r && r.category
-    ? `<span class="tag cat">${escapeHtml(CAT_NAMES[r.category] || r.category)}</span>` : '';
+    ? `<span class="tag cat">${CAT_NAMES[r.category] || r.category}</span>` : '';
+  const remoteTag = item.remote ? '<span class="tag cat" title="从图片链接导入">URL</span>' : '';
   const dim = r && r.w ? ` · ${r.w}×${r.h}` : '';
-  const relPath = item.relPath && item.relPath !== item.file.name
+  const relPath = item.relPath && item.file.name && item.relPath !== item.file.name
     ? `<div class="cell-path" title="${escapeHtml(item.relPath)}">${escapeHtml(item.relPath)}</div>` : '';
 
   let notice = '';
-  if (r && r.status === 'duplicate') {
+  if (item.importing) {
+    notice = `<div class="qitem-notice">${icon('info', 'sm')} 正在从链接下载并入库…</div>`;
+  } else if (r && r.status === 'duplicate') {
     notice = `<div class="qitem-notice">${icon('info', 'sm')} 与库内 ${escapeHtml(r.assignedName || '')} 完全相同，已按策略跳过</div>`;
   } else if (r && r.notice) {
     notice = `<div class="qitem-notice">${escapeHtml(r.notice)}</div>`;
@@ -902,23 +1306,24 @@ function queueItemInner(item, i) {
   const canCopy = r && (r.status === 'ok' || r.status === 'duplicate') && r.url;
   const copyBtn = canCopy
     ? `<button class="icon-btn" type="button" data-copy-url="${escapeHtml(r.url)}" title="复制链接">${icon('copy')}</button>` : '';
-  const retryBtn = r && r.status === 'failed'
+  const retryBtn = r && r.status === 'failed' && !item.remote
     ? `<button class="icon-btn" type="button" data-retry="${i}" title="重试这一项">${icon('retry')}</button>` : '';
   const removeBtn = !item.done
     ? `<button class="icon-btn" type="button" data-remove="${i}" title="移出队列" ${state.uploading ? 'disabled' : ''}>${icon('close')}</button>` : '';
 
   const serverThumb = r && (r.status === 'ok' || r.status === 'duplicate') && r.rel
-    ? `/api/thumb?p=${encodeURIComponent(r.rel)}&w=160${r.mtime ? `&v=${Math.round(r.mtime)}` : ''}` : '';
-  const thumbSrc = serverThumb || item.previewUrl;
+    ? `/api/thumb?p=${encodeURIComponent(r.rel)}&w=160&v=${Math.round(r.mtime || 0)}` : '';
+  const thumbSrc = serverThumb || item.previewUrl || (item.remote ? item.sourceUrl : '');
   const thumb = thumbSrc
-    ? `<img class="qitem-thumb" loading="lazy" src="${thumbSrc}" alt="" />`
+    ? `<img class="qitem-thumb" loading="lazy" src="${escapeHtml(thumbSrc)}" alt="" data-qpreview="${i}"
+        tabindex="0" role="button" title="点击浏览大图" />`
     : `<div class="qitem-thumb qitem-thumb-empty">${icon('image')}</div>`;
 
   return `${thumb}
     <div class="qitem-main">
       <div class="qitem-name">${escapeHtml(item.file.name)}</div>
       ${relPath}
-      <div class="qitem-meta">${statusTag} ${catTag} <span>${fmtSize(item.file.size)}${dim}</span></div>
+      <div class="qitem-meta">${statusTag} ${remoteTag} ${catTag} <span>${item.file.size ? fmtSize(item.file.size) : '—'}${dim}</span></div>
       ${notice}${err}
     </div>
     <div class="qitem-actions">${copyBtn}${retryBtn}${removeBtn}</div>`;
@@ -926,20 +1331,21 @@ function queueItemInner(item, i) {
 
 function updateQueueSummary() {
   const q = state.queue;
-  const pending = q.filter((it) => !it.done).length;
+  const pending = q.filter((it) => !it.done && !it.remote).length;
+  const importing = q.filter((it) => it.importing).length;
   const ok = q.filter((it) => it.result && it.result.status === 'ok').length;
   const dup = q.filter((it) => it.result && it.result.status === 'duplicate').length;
   const fail = q.filter((it) => it.result && it.result.status === 'failed').length;
   const totalSize = q.reduce((sum, it) => sum + (it.file.size || 0), 0);
   $('queueSummary').textContent = q.length
-    ? `共 ${q.length} 张 · 待上传 ${pending}${ok ? ` · 成功 ${ok}` : ''}${dup ? ` · 重复 ${dup}` : ''}${fail ? ` · 失败 ${fail}` : ''} · ${fmtSize(totalSize)}`
+    ? `共 ${q.length} 张 · 待上传 ${pending}${importing ? ` · 导入中 ${importing}` : ''}${ok ? ` · 成功 ${ok}` : ''}${dup ? ` · 重复 ${dup}` : ''}${fail ? ` · 失败 ${fail}` : ''} · ${fmtSize(totalSize)}`
     : '';
 }
 
 function updateQueueActionState() {
   const q = state.queue;
-  const pending = q.filter((it) => !it.done).length;
-  const failed = q.filter((it) => it.done && it.result && it.result.status === 'failed').length;
+  const pending = q.filter((it) => !it.done && !it.remote).length;
+  const failed = q.filter((it) => it.done && !it.remote && it.result && it.result.status === 'failed').length;
   const hasLinks = q.some((it) => it.result && (it.result.status === 'ok' || it.result.status === 'duplicate') && it.result.url);
 
   $('btnUpload').hidden = state.uploading;
@@ -961,8 +1367,9 @@ function updateQueueActionState() {
 
 function queueMatchesFilter(item, filter) {
   if (!filter || filter === 'all') return true;
+  if (item.importing) return false; // 链接还在导入，不属于某一完成状态
   const status = item.done ? (item.result && item.result.status) : 'pending';
-  if (filter === 'pending') return status === 'pending';
+  if (filter === 'pending') return status === 'pending' && !item.remote;
   if (filter === 'duplicate') return status === 'duplicate';
   if (filter === 'ok') return status === 'ok';
   if (filter === 'failed') return status === 'failed';
@@ -1000,8 +1407,105 @@ function renderUploadProgress(done, total, ok, dup, fail) {
   $('uploadProgressStats').textContent = `成功 ${ok} · 重复 ${dup} · 失败 ${fail}`;
 }
 
+/* ---------------- 上传队列图片预览 ---------------- */
+let queuePreviewRows = [];
+let queuePreviewPos = 0;
+
+function queuePreviewSource(item) {
+  const r = item.result;
+  if (r && (r.status === 'ok' || r.status === 'duplicate') && r.rel) {
+    const v = r.mtime ? `&v=${Math.round(r.mtime)}` : '';
+    return `/api/thumb?p=${encodeURIComponent(r.rel)}&w=1800${v}`;
+  }
+  return item.previewUrl || item.sourceUrl || '';
+}
+
+function queuePreviewRowsNow() {
+  return state.queue
+    .map((item, i) => ({ item, i }))
+    .filter(({ item }) => queueMatchesFilter(item, state.queueFilter));
+}
+
+function renderQueuePreview() {
+  const row = queuePreviewRows[queuePreviewPos];
+  if (!row) return closeQueuePreview();
+  const { item } = row;
+  const src = queuePreviewSource(item);
+  if (!src) return closeQueuePreview();
+  const img = $('queuePreviewImg');
+  if (img.getAttribute('src') !== src) img.src = src;
+  img.alt = item.file.name || '';
+  $('queuePreviewName').textContent = item.file.name || '';
+
+  const r = item.result || {};
+  const bits = [];
+  if (item.importing) bits.push('导入中');
+  else if (!item.done) bits.push('待上传');
+  else if (r.status === 'ok') bits.push(`已归档 ${r.assignedName || ''}`);
+  else if (r.status === 'duplicate') bits.push(`库内已有 ${r.assignedName || ''}`);
+  else if (r.status === 'failed') bits.push('失败');
+  if (r.w) bits.push(`${r.w}×${r.h}`);
+  if (item.file.size) bits.push(fmtSize(item.file.size));
+  bits.push(`第 ${queuePreviewPos + 1} / ${queuePreviewRows.length} 张`);
+  $('queuePreviewMeta').textContent = bits.filter(Boolean).join(' · ');
+  $('queuePreviewHint').textContent = queuePreviewRows.length > 1 ? '← → 切换 · Esc 关闭' : 'Esc 关闭';
+  $('queuePreviewPrev').disabled = queuePreviewRows.length < 2;
+  $('queuePreviewNext').disabled = queuePreviewRows.length < 2;
+}
+
+function openQueuePreview(index) {
+  const rows = queuePreviewRowsNow();
+  const pos = rows.findIndex((row) => row.i === index);
+  if (pos < 0) return;
+  if (!queuePreviewSource(rows[pos].item)) return toast('这张图片暂时没有可预览的源', 'warn');
+  queuePreviewRows = rows;
+  queuePreviewPos = pos;
+  $('queuePreview').hidden = false;
+  syncOverlayLock();
+  renderQueuePreview();
+  setTimeout(() => $('queuePreviewClose').focus(), 0);
+}
+
+function stepQueuePreview(delta) {
+  if ($('queuePreview').hidden || queuePreviewRows.length < 2) return;
+  queuePreviewPos = (queuePreviewPos + delta + queuePreviewRows.length) % queuePreviewRows.length;
+  renderQueuePreview();
+}
+
+function closeQueuePreview() {
+  if ($('queuePreview').hidden) return;
+  const row = queuePreviewRows[queuePreviewPos];
+  $('queuePreview').hidden = true;
+  $('queuePreviewImg').removeAttribute('src');
+  syncOverlayLock();
+  if (row) {
+    const thumb = $('queueList').querySelector(`[data-qpreview="${row.i}"]`);
+    if (thumb) thumb.focus();
+  }
+}
+
+$('queuePreviewClose').addEventListener('click', closeQueuePreview);
+$('queuePreviewPrev').addEventListener('click', () => stepQueuePreview(-1));
+$('queuePreviewNext').addEventListener('click', () => stepQueuePreview(1));
+$('queuePreview').addEventListener('click', (e) => {
+  if (e.target === $('queuePreview')) closeQueuePreview();
+});
+$('queueList').addEventListener('keydown', (e) => {
+  const thumb = e.target.closest('[data-qpreview]');
+  if (!thumb) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    openQueuePreview(Number(thumb.dataset.qpreview));
+  }
+});
+
 // 队列事件委托
 $('queueList').addEventListener('click', async (e) => {
+  const pv = e.target.closest('[data-qpreview]');
+  if (pv) {
+    openQueuePreview(Number(pv.dataset.qpreview));
+    return;
+  }
   const rm = e.target.closest('[data-remove]');
   if (rm) {
     if (state.uploading) return toast('上传过程中不能移出队列', 'warn');
@@ -1035,7 +1539,7 @@ $('queueList').addEventListener('click', async (e) => {
 
 $('btnRetryFailed').addEventListener('click', () => {
   if (state.uploading) return;
-  const failed = state.queue.filter((it) => it.done && it.result && it.result.status === 'failed');
+  const failed = state.queue.filter((it) => it.done && !it.remote && it.result && it.result.status === 'failed');
   if (!failed.length) return toast('没有失败的文件', 'warn');
   for (const it of failed) {
     it.done = false;
@@ -1098,7 +1602,7 @@ $('btnCopyBatch').addEventListener('click', async () => {
 $('btnUpload').addEventListener('click', async () => {
   if (state.uploading) return;
   const maxBatch = (state.cfg && state.cfg.upload && state.cfg.upload.maxBatchFiles) || 200;
-  const allPending = state.queue.filter((it) => !it.done);
+  const allPending = state.queue.filter((it) => !it.done && !it.remote);
   const pending = allPending.slice(0, maxBatch);
   if (!pending.length) return toast('队列中没有待上传的文件', 'warn');
   if (allPending.length > pending.length) {
@@ -1274,6 +1778,46 @@ function renderCatChips() {
       applyFilters();
       window.scrollTo(0, 0);
       syncUrlState('replace');
+    });
+    wrap.appendChild(chip);
+  }
+  if (state.tagFilter) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip active';
+    chip.setAttribute('aria-pressed', 'true');
+    chip.title = '点击清除标签筛选';
+    chip.textContent = `标签: ${state.tagFilter} ✕`;
+    chip.addEventListener('click', () => {
+      state.tagFilter = '';
+      updateFilterControls();
+      renderCatChips();
+      applyFilters();
+      window.scrollTo(0, 0);
+    });
+    wrap.appendChild(chip);
+  }
+  if (hasColorCombo()) {
+    const c = state.colorCombo;
+    const parts = [];
+    if (c.include.length) {
+      parts.push(`${c.mode === 'all' ? '同时' : '任一'} ${c.include.map((x) => COLOR_LABELS[x] || x).join(' + ')}`);
+    }
+    if (c.exclude.length) {
+      parts.push(`排除 ${c.exclude.map((x) => COLOR_LABELS[x] || x).join('/')}`);
+    }
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip active';
+    chip.setAttribute('aria-pressed', 'true');
+    chip.title = '点击清除多色组合筛选';
+    chip.textContent = `${parts.join(' · ')} ✕`;
+    chip.addEventListener('click', () => {
+      state.colorCombo = { include: [], exclude: [], mode: 'any' };
+      updateFilterControls();
+      renderCatChips();
+      applyFilters();
+      window.scrollTo(0, 0);
     });
     wrap.appendChild(chip);
   }
@@ -1481,7 +2025,8 @@ function monthKeyOf(ms) {
 
 function hasActiveFilters() {
   return !!(state.dir || state.format !== 'all' || state.keyword || state.minSize ||
-    state.minWidth || state.month || state.tagFilter || state.colorFilter);
+    state.minWidth || state.month || state.tagFilter || state.colorFilter ||
+    hasColorCombo() || state.metaFilter);
 }
 
 function updateFilterControls() {
@@ -1489,9 +2034,23 @@ function updateFilterControls() {
   $('sizeFilter').value = String(state.minSize);
   $('widthFilter').value = String(state.minWidth);
   if ($('colorFilter')) $('colorFilter').value = state.colorFilter;
+  if ($('metaFilter')) $('metaFilter').value = state.metaFilter;
   $('sortSel').value = state.sort;
   if ($('searchBox').value !== state.keyword) $('searchBox').value = state.keyword;
   $('btnClearFilters').hidden = !hasActiveFilters();
+  // 「筛选」菜单上的数字只统计收进菜单的条件，搜索/格式/排序始终可见，不重复提示
+  const advancedCount = [state.minSize, state.minWidth, state.month,
+    state.tagFilter, state.colorFilter, state.metaFilter].filter(Boolean).length +
+    (hasColorCombo() ? 1 : 0);
+  const comboBtn = $('btnColorCombo');
+  if (comboBtn) comboBtn.classList.toggle('active-chip', hasColorCombo());
+  const filterCount = $('filterCount');
+  if (filterCount) {
+    filterCount.hidden = advancedCount === 0;
+    filterCount.textContent = String(advancedCount);
+  }
+  const filterMenuBtn = $('filterMenuBtn');
+  if (filterMenuBtn) filterMenuBtn.classList.toggle('active-chip', advancedCount > 0);
   $('btnGroup').setAttribute('aria-pressed', state.grouped ? 'true' : 'false');
   $('btnGroup').classList.toggle('active-chip', state.grouped);
   $('btnViewMode').querySelector('span').textContent = state.viewMode === 'cover' ? '完整显示' : '裁剪显示';
@@ -1505,7 +2064,9 @@ function clearFilters() {
   state.minWidth = 0;
   state.month = '';
   state.tagFilter = '';
+  state.metaFilter = '';
   state.colorFilter = '';
+  state.colorCombo = { include: [], exclude: [], mode: 'any' };
   state.pageLimit = PAGE_SIZE;
   renderTree();
   renderCatChips();
@@ -1533,7 +2094,7 @@ function colorBucketOf(hex) {
   const l = (max + min) / 2;
   const d = max - min;
   const s = d === 0 ? 0 : (l > 0.5 ? d / (2 - max - min) : d / (max + min));
-  if (s < 0.12 || l < 0.08 || l > 0.94) return 'mono';
+  if (s < 0.14 || l < 0.05 || l > 0.97) return 'mono';
   let h;
   if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
   else if (max === g) h = ((b - r) / d + 2) * 60;
@@ -1549,10 +2110,134 @@ function colorBucketOf(hex) {
   return 'mono';
 }
 
+const COLOR_LABELS = {
+  red: '红色', orange: '橙色', yellow: '黄色', green: '绿色',
+  cyan: '青色', blue: '蓝色', purple: '紫色', pink: '粉色', mono: '黑白灰'
+};
+const COLOR_ORDER = ['red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'pink', 'mono'];
+const COLOR_SWATCHES = {
+  red: '#e53935', orange: '#fb8c00', yellow: '#fdd835', green: '#43a047',
+  cyan: '#00acc1', blue: '#1e88e5', purple: '#8e24aa', pink: '#ec407a', mono: '#9e9e9e'
+};
+
+/** 当前是否启用了颜色组合（多选 / 排除） */
+function hasColorCombo() {
+  const c = state.colorCombo;
+  return c.include.length > 0 || c.exclude.length > 0;
+}
+
+function colorQueryActive() {
+  return !!state.colorFilter || hasColorCombo();
+}
+
+/** 取一张图的颜色系；旧数据回退到单主色 */
+function colorBucketsOfRow(row) {
+  const key = colorKeyOf(row);
+  const set = state.colorSets.get(key);
+  if (set && set.length) return set.map((s) => s.bucket);
+  const hex = state.colorMap.get(key);
+  return hex ? [state.colorBuckets.get(key) || colorBucketOf(hex)] : [];
+}
+
+/** 单主色 / 多色组合的统一匹配；表情包不参与颜色分类 */
+function rowMatchesColor(row) {
+  if (row.category === 'emoticon') return false;
+  const buckets = colorBucketsOfRow(row);
+  const combo = state.colorCombo;
+  if (combo.include.length || combo.exclude.length) {
+    if (combo.exclude.some((c) => buckets.includes(c))) return false;
+    if (!combo.include.length) return true;
+    return combo.mode === 'all'
+      ? combo.include.every((c) => buckets.includes(c))
+      : combo.include.some((c) => buckets.includes(c));
+  }
+  return state.colorFilter ? buckets.includes(state.colorFilter) : true;
+}
+
+/* ---------------- 多色组合面板 ---------------- */
+let colorDraft = { include: [], exclude: [], mode: 'any' };
+
+function renderColorChipGrid(el, kind) {
+  if (!el) return;
+  el.innerHTML = COLOR_ORDER.map((c) => {
+    const on = colorDraft[kind].includes(c);
+    return `<button type="button" class="color-chip${kind === 'exclude' ? ' exclude' : ''}${on ? ' active' : ''}"
+      data-color="${c}" data-kind="${kind}" aria-pressed="${on}">
+      <span class="swatch" style="background:${COLOR_SWATCHES[c]}"></span>${COLOR_LABELS[c]}
+    </button>`;
+  }).join('');
+}
+
+function renderColorPanel() {
+  renderColorChipGrid($('colorIncludeGrid'), 'include');
+  renderColorChipGrid($('colorExcludeGrid'), 'exclude');
+  document.querySelectorAll('input[name="colorMode"]').forEach((r) => {
+    r.checked = r.value === colorDraft.mode;
+  });
+}
+
+function openColorPanel() {
+  colorDraft = {
+    include: [...state.colorCombo.include],
+    exclude: [...state.colorCombo.exclude],
+    mode: state.colorCombo.mode
+  };
+  if (!colorDraft.include.length && state.colorFilter) colorDraft.include = [state.colorFilter];
+  renderColorPanel();
+  openModal('colorPanel');
+}
+
+if ($('btnColorCombo')) $('btnColorCombo').addEventListener('click', openColorPanel);
+if ($('colorPanel')) {
+  $('colorPanel').addEventListener('click', (e) => {
+    const chip = e.target.closest('.color-chip');
+    if (!chip) return;
+    const color = chip.dataset.color;
+    const kind = chip.dataset.kind;
+    const arr = colorDraft[kind];
+    const idx = arr.indexOf(color);
+    if (idx >= 0) arr.splice(idx, 1);
+    else arr.push(color);
+    // 同一颜色不能同时包含与排除
+    const other = kind === 'include' ? colorDraft.exclude : colorDraft.include;
+    const oi = other.indexOf(color);
+    if (oi >= 0) other.splice(oi, 1);
+    renderColorPanel();
+  });
+}
+document.querySelectorAll('input[name="colorMode"]').forEach((r) => {
+  r.addEventListener('change', () => { if (r.checked) colorDraft.mode = r.value; });
+});
+if ($('btnColorClear')) {
+  $('btnColorClear').addEventListener('click', () => {
+    colorDraft = { include: [], exclude: [], mode: 'any' };
+    renderColorPanel();
+  });
+}
+if ($('btnColorApply')) {
+  $('btnColorApply').addEventListener('click', () => {
+    state.colorCombo = {
+      include: [...colorDraft.include],
+      exclude: [...colorDraft.exclude],
+      mode: colorDraft.mode
+    };
+    if (hasColorCombo()) {
+      state.colorFilter = '';
+      if ($('colorFilter')) $('colorFilter').value = '';
+    }
+    closeModal('colorPanel');
+    updateFilterControls();
+    renderCatChips();
+    applyFilters();
+    window.scrollTo(0, 0);
+  });
+}
+
 /** 分批向服务端请求主色；完成后重新应用筛选。失败项标记为已尝试，避免反复请求。 */
 async function ensureColors(rows) {
   if (state.colorAnalyzing) return;
   const pending = rows.filter((r) => {
+    if (r.category === 'emoticon') return false; // 表情包不参与颜色分类
     const key = colorKeyOf(r);
     return !state.colorMap.has(key) && !state.colorTried.has(key);
   });
@@ -1578,10 +2263,21 @@ async function ensureColors(rows) {
         throw e;
       }
       const colors = res.colors || {};
+      const buckets = res.buckets || {};
+      const sets = res.sets || {};
       for (const r of chunk) {
         const key = colorKeyOf(r);
-        if (colors[r.rel]) state.colorMap.set(key, colors[r.rel]);
-        else state.colorTried.add(key);
+        if (colors[r.rel]) {
+          const dominantBucket = buckets[r.rel] || colorBucketOf(colors[r.rel]);
+          state.colorMap.set(key, colors[r.rel]);
+          state.colorBuckets.set(key, dominantBucket);
+          const list = Array.isArray(sets[r.rel]) && sets[r.rel].length
+            ? sets[r.rel]
+            : [{ bucket: dominantBucket, color: colors[r.rel], share: 1 }];
+          state.colorSets.set(key, list);
+        } else {
+          state.colorTried.add(key);
+        }
       }
       state.colorDone += chunk.length;
       const lc = $('libCount');
@@ -1595,43 +2291,56 @@ async function ensureColors(rows) {
   }
 }
 
+/** 单张图是否命中当前筛选（ignoreMonth 供时间线统计各月数量时忽略月份条件） */
+function rowMatchesFilters(r, opts = {}) {
+  const d = state.dir;
+  const kw = String(state.keyword || '').toLowerCase();
+  if (d === '__other__') { if (r.category !== '其他') return false; }
+  else if (d && !(r.rel === d || r.rel.startsWith(d + '/'))) return false;
+  if (state.format !== 'all' && r.format !== state.format) return false;
+  const rowTags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : [];
+  if (state.tagFilter && !rowTags.includes(state.tagFilter)) return false;
+  if (state.metaFilter === 'tagged' && r.status !== 'tagged') return false;
+  if (state.metaFilter === 'partial' && r.status !== 'partial') return false;
+  if (state.metaFilter === 'untagged' && r.status && r.status !== 'empty') return false;
+  if (kw.startsWith('tag:')) {
+    const tag = kw.slice(4).trim();
+    if (!tag || !rowTags.some((t) => String(t).toLowerCase().includes(tag))) return false;
+  } else if (kw.startsWith('author:')) {
+    const a = kw.slice(7).trim();
+    if (!a || !String(r.author || '').toLowerCase().includes(a)) return false;
+  } else if (kw.startsWith('source:')) {
+    const s = kw.slice(7).trim();
+    if (!s || !String(r.source || '').toLowerCase().includes(s)) return false;
+  } else if (kw) {
+    const alt = String(state.alts[r.rel] || '').toLowerCase();
+    const credit = [r.author, r.source, r.platform, r.license, r.title, r.description, r.note, r.originalName, r.sourceUrl]
+      .filter(Boolean).join(' ').toLowerCase();
+    if (!r.rel.toLowerCase().includes(kw) && !r.name.toLowerCase().includes(kw)
+      && !alt.includes(kw) && !credit.includes(kw)) {
+      return false;
+    }
+  }
+  if (state.minSize && !(r.size >= state.minSize)) return false;
+  if (state.minWidth && !((r.w || 0) >= state.minWidth)) return false;
+  if (!opts.ignoreMonth && state.month && monthKeyOf(r.mtime) !== state.month) return false;
+  return true;
+}
+
 /** 本地过滤 + 排序 */
 function applyFilters() {
-  const d = state.dir;
-  const kw = state.keyword.toLowerCase();
-  let rows = state.libAll.filter((r) => {
-    if (d === '__other__') { if (r.category !== '其他') return false; }
-    else if (d && !(r.rel === d || r.rel.startsWith(d + '/'))) return false;
-    if (state.format !== 'all' && r.format !== state.format) return false;
-    const rowTags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : [];
-    if (state.tagFilter && !rowTags.includes(state.tagFilter)) return false;
-    if (kw.startsWith('tag:')) {
-      const tag = kw.slice(4).trim();
-      if (!tag || !rowTags.some((t) => String(t).toLowerCase().includes(tag))) return false;
-    } else if (kw) {
-      const alt = String(state.alts[r.rel] || '').toLowerCase();
-      if (!r.rel.toLowerCase().includes(kw) && !r.name.toLowerCase().includes(kw) && !alt.includes(kw)) {
-        return false;
-      }
-    }
-    if (state.minSize && !(r.size >= state.minSize)) return false;
-    if (state.minWidth && !((r.w || 0) >= state.minWidth)) return false;
-    if (state.month && monthKeyOf(r.mtime) !== state.month) return false;
-    return true;
-  });
+  let rows = state.libAll.filter((r) => rowMatchesFilters(r));
 
-  if (state.colorFilter) {
+  if (colorQueryActive()) {
     const pending = rows.filter((r) => {
+      if (r.category === 'emoticon') return false; // 表情包不参与颜色分类
       const key = colorKeyOf(r);
       return !state.colorMap.has(key) && !state.colorTried.has(key);
     });
     if (pending.length && !state.colorAnalyzing) ensureColors(pending);
     // 分析期间先展示完整结果并显示进度，算完再收窄，避免页面空白/闪烁
     if (!state.colorAnalyzing) {
-      rows = rows.filter((r) => {
-        const c = state.colorMap.get(colorKeyOf(r));
-        return c && colorBucketOf(c) === state.colorFilter;
-      });
+      rows = rows.filter((r) => rowMatchesColor(r));
     }
   }
 
@@ -1685,7 +2394,22 @@ function cellHtml(row) {
   const dir = dirOf(row.rel);
   const pathLabel = cellSubLabel(dir);
   const dim = row.w && row.h ? `${row.w}×${row.h}` : '';
-  const mainColor = state.colorMap.get(colorKeyOf(row)) || '';
+  // 表情包不参与颜色分类，不显示主色点；其他图片可显示多个颜色系
+  let colorSet = row.category === 'emoticon' ? [] : (state.colorSets.get(colorKeyOf(row)) || []);
+  if (!colorSet.length && row.category !== 'emoticon') {
+    const c = state.colorMap.get(colorKeyOf(row)) || '';
+    if (c) {
+      const bucket = state.colorBuckets.get(colorKeyOf(row)) || colorBucketOf(c);
+      colorSet = [{ bucket, color: c }];
+    }
+  }
+  const colorDots = colorSet.slice(0, 3).map((s, i) => {
+    const label = COLOR_LABELS[s.bucket] || s.bucket;
+    const pct = s.share != null ? ` ${Math.round(Number(s.share) * 100)}%` : '';
+    const title = `${i === 0 ? '主色' : '辅色'} ${s.color} · ${label}${pct}`;
+    return `<span class="cell-color${i === 0 ? '' : ' secondary'}" title="${escapeHtml(title)}" style="background:${escapeHtml(s.color)}"></span>`;
+  }).join('');
+  const colorDotsHtml = colorDots ? `<span class="cell-colors">${colorDots}</span>` : '';
   const altText = state.alts[row.rel] || row.name;
   const label = `${row.name}，${CAT_NAMES[row.category] || row.category}，${sel ? '已选择' : '未选择'}。回车预览，空格选择`;
   return `<div class="cell${sel ? ' selected' : ''}" data-rel="${escapeHtml(row.rel)}" data-name="${escapeHtml(row.name)}"
@@ -1699,7 +2423,7 @@ function cellHtml(row) {
     <div class="cell-info">
       <div class="cell-name" title="${escapeHtml(row.rel)}">${escapeHtml(row.name)}</div>
       <div class="cell-path" title="${escapeHtml(dir)}">${escapeHtml(pathLabel)}</div>
-      <div class="cell-meta">${mainColor ? `<span class="cell-color" title="主色 ${escapeHtml(mainColor)}" style="background:${escapeHtml(mainColor)}"></span>` : ''}<span>${escapeHtml(CAT_NAMES[row.category] || row.category)}</span><span>${dim} · ${fmtSize(row.size)}</span></div>
+      <div class="cell-meta">${colorDotsHtml}<span>${escapeHtml(CAT_NAMES[row.category] || row.category)}</span><span>${dim} · ${fmtSize(row.size)}</span></div>
     </div>
   </div>`;
 }
@@ -1969,8 +2693,19 @@ $('widthFilter').addEventListener('change', () => { state.minWidth = Number($('w
 if ($('colorFilter')) {
   $('colorFilter').addEventListener('change', () => {
     state.colorFilter = $('colorFilter').value;
+    // 单选颜色时清掉多色组合，避免两套条件互相干扰
+    if (state.colorFilter) state.colorCombo = { include: [], exclude: [], mode: 'any' };
     // 重新选择颜色时允许重试上次分析失败的文件
     if (state.colorFilter) state.colorTried.clear();
+    updateFilterControls();
+    renderCatChips();
+    applyFilters();
+    window.scrollTo(0, 0);
+  });
+}
+if ($('metaFilter')) {
+  $('metaFilter').addEventListener('change', () => {
+    state.metaFilter = $('metaFilter').value;
     applyFilters();
     window.scrollTo(0, 0);
   });
@@ -1984,6 +2719,31 @@ $('searchBox').addEventListener('input', debounce(() => {
 $('btnClearFilters').addEventListener('click', clearFilters);
 $('btnEmptyClear').addEventListener('click', clearFilters);
 $('btnLibRetry').addEventListener('click', () => refreshLibrary());
+
+/* 图片库工具栏分组菜单：同一时间只开一个，点击菜单项或空白处自动收起 */
+const toolbarMenus = [...document.querySelectorAll('details.toolbar-menu')];
+function closeToolbarMenus(except) {
+  for (const menu of toolbarMenus) {
+    if (menu !== except && menu.open) menu.open = false;
+  }
+}
+for (const menu of toolbarMenus) {
+  menu.addEventListener('toggle', () => {
+    if (menu.open) closeToolbarMenus(menu);
+  });
+  const pop = menu.querySelector('.menu-pop');
+  if (pop) {
+    pop.addEventListener('click', (e) => {
+      if (e.target.closest('button, a')) menu.open = false;
+    });
+  }
+}
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('details.toolbar-menu')) closeToolbarMenus();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeToolbarMenus();
+});
 
 $('btnViewMode').addEventListener('click', () => {
   state.viewMode = state.viewMode === 'cover' ? 'contain' : 'cover';
@@ -2076,6 +2836,7 @@ function openLightbox(rel, opts = {}) {
   };
   $('lbStage').classList.remove('actual');
   $('lightbox').hidden = false;
+  raiseOverlay($('lightbox'));
   syncOverlayLock();
   renderLightbox();
   if (opts.fromUrl) {
@@ -2091,6 +2852,11 @@ function openLightbox(rel, opts = {}) {
 
 function closeLightbox(fromPop = false, skipHistory = false) {
   if (!fromPop && !skipHistory && lbPushedHistory) {
+    // 已经有一次后退在等 popstate 时忽略重复 Esc，避免连按两次跳过上一层历史
+    if (overlayBackPending && overlayBackPending.type === 'lightbox') return;
+    const pending = { type: 'lightbox' };
+    overlayBackPending = pending;
+    setTimeout(() => { if (overlayBackPending === pending) overlayBackPending = null; }, 1000);
     history.back(); // 用浏览器后退关闭，历史记录保持干净
     return;
   }
@@ -2285,7 +3051,7 @@ function lbSetActual(on) {
 
 $('lbPrev').addEventListener('click', () => lbStep(-1));
 $('lbNext').addEventListener('click', () => lbStep(1));
-$('lbClose').addEventListener('click', closeLightbox);
+$('lbClose').addEventListener('click', () => closeLightbox());
 $('lbRotateLeft').addEventListener('click', () => {
   const rel = state.lb.list[state.lb.pos];
   if (rel) openRotatePanel([rel], { angle: -90, fromLightbox: true });
@@ -2515,7 +3281,7 @@ async function trashPaths(rels, opts = {}) {
     const ok = await confirmDialog({
       title: '移入回收站',
       message: `将选中的 ${rels.length} 张图片移入回收站？`,
-      detail: '可以随时在回收站恢复；不会直接删除文件。',
+      detail: opts.detail || '可以随时在回收站恢复；不会直接删除文件。',
       okText: '移入回收站'
     });
     if (!ok) return null;
@@ -2910,6 +3676,173 @@ setModalGuard('dupPanel',
   '重复检测仍在扫描，关闭面板会丢失本次结果。',
   '服务端可能继续扫描；建议等结果出来后再关闭。');
 
+/**
+ * 单张图片查重：只刷新这一张的指纹并与图库索引比对，
+ * 不做全库解码重扫（上传前查重用的同一套指纹）。
+ */
+async function scanDuplicatesFor(rel) {
+  if (!rel) return toast('请先选择图片', 'warn');
+  if (state.dupScanning) return toast('正在扫描，请稍候', 'warn');
+  openModal('dupPanel');
+  $('dupMeta').textContent = '正在查找与当前图片重复或相似的内容…';
+  $('btnKeepOriginalAll').hidden = true;
+  $('dupBody').innerHTML = `<div class="empty">
+    <div class="skeleton" style="width:42px;height:42px;border-radius:50%"></div>
+    <div class="dup-wait">正在比对这张图的指纹…</div></div>`;
+  state.dupScanning = true;
+  try {
+    let r;
+    try {
+      r = await api('/api/duplicates/scan-one', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rel }),
+        timeoutMs: 120000
+      });
+    } catch (e) {
+      if (!/请求失败（HTTP 404）/.test(e.message)) throw e;
+      // 兼容旧服务端（没有 scan-one）：退回全库扫描，再取包含当前图片的组
+      const full = await api('/api/duplicates/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deep: true }),
+        timeoutMs: 10 * 60 * 1000
+      });
+      const all = [
+        ...(full.exactGroups || []).map((g) => ({ g, exact: true })),
+        ...(full.similarGroups || []).map((g) => ({ g, exact: false }))
+      ];
+      const hit = all.find((x) => x.g.some((it) => it.rel === rel));
+      r = {
+        exactGroups: hit && hit.exact ? [hit.g] : [],
+        similarGroups: hit && !hit.exact ? [hit.g] : []
+      };
+    }
+    $('dupBody').innerHTML = '';
+    state.dupScanning = false;
+    const exact = r.exactGroups || [];
+    const similar = r.similarGroups || [];
+    if (!exact.length && !similar.length) {
+      $('dupMeta').textContent = '单图查重';
+      $('dupBody').innerHTML = '<div class="empty">没有找到与这张图重复或相似的图片</div>';
+      return;
+    }
+    const countOf = (groups) => groups.reduce((n, g) => n + Math.max(0, g.length - 1), 0);
+    $('dupMeta').textContent =
+      `单图查重 · 完全重复 ${countOf(exact)} 张 · 疑似相似 ${countOf(similar)} 张`;
+    if (exact.length) renderDupGroups(exact, '完全重复（字节级相同）', false);
+    if (similar.length) renderDupGroups(similar, '疑似相似（感知哈希）', true);
+    syncKeepAllVisibility();
+  } catch (e) {
+    state.dupScanning = false;
+    $('dupMeta').textContent = '';
+    const msg = /请求失败（HTTP 404）/.test(e.message)
+      ? '服务端版本较旧，重启管理器后再试'
+      : e.message;
+    $('dupBody').innerHTML = `<div class="empty">查找失败：${escapeHtml(msg)}</div>`;
+  }
+}
+
+/* ---------------- 单图以图搜源（IQDB） ---------------- */
+
+let sourceSearchState = null;
+
+function renderSourceResults() {
+  const { rel, results } = sourceSearchState || {};
+  const box = $('sourceResults');
+  if (!results || !results.length) {
+    box.innerHTML = '<div class="source-empty">没有找到匹配结果，也可能是 IQDB 临时限流；稍后再试一次。</div>';
+    return;
+  }
+  box.innerHTML = results.map((x, i) => {
+    const artistTag = (x.tags || []).find((t) => /^artist:/i.test(t));
+    return `<div class="source-row" data-i="${i}">
+      <div class="source-head">
+        <span class="source-sim">${x.similarity}%</span>
+        <span class="source-site">${escapeHtml(x.site || '')}</span>
+        <a class="source-link" href="${escapeHtml(x.pageUrl)}" target="_blank" rel="noopener">${escapeHtml(x.pageUrl)}</a>
+      </div>
+      <div class="source-tags">
+        ${(x.tags || []).slice(0, 24).map((t) => `<span class="source-tag">${escapeHtml(t)}</span>`).join('')}
+        ${(x.tags || []).length > 24 ? `<span class="source-tag">+${x.tags.length - 24}</span>` : ''}
+      </div>
+      <div class="source-actions">
+        <button class="btn small" type="button" data-source-use="${i}">用作出处</button>
+        ${artistTag ? `<button class="btn small ghost" type="button" data-source-author="${i}">填作者</button>` : ''}
+        <button class="btn small ghost" type="button" data-source-tags="${i}">复制标签</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  const patchMeta = async (patch) => {
+    await api('/api/meta', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [rel], patch })
+    });
+    await refreshLibrary();
+  };
+  box.querySelectorAll('[data-source-use]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const x = results[Number(btn.dataset.sourceUse)];
+      if (!x) return;
+      try {
+        await patchMeta({
+          source: `${x.site || 'IQDB'} · IQDB ${x.similarity}%`,
+          sourceUrl: x.pageUrl,
+          platform: x.site || ''
+        });
+        toast('已写入出处信息', 'ok');
+      } catch (e) { toast(`写入失败：${e.message}`, 'err'); }
+    });
+  });
+  box.querySelectorAll('[data-source-author]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const x = results[Number(btn.dataset.sourceAuthor)];
+      const tag = (x.tags || []).find((t) => /^artist:/i.test(t));
+      if (!tag) return;
+      const author = tag.replace(/^artist:/i, '').replace(/_/g, ' ').slice(0, 120);
+      try {
+        await patchMeta({ author });
+        toast(`已填入作者：${author}`, 'ok');
+      } catch (e) { toast(`写入失败：${e.message}`, 'err'); }
+    });
+  });
+  box.querySelectorAll('[data-source-tags]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const x = results[Number(btn.dataset.sourceTags)];
+      const text = (x.tags || []).join(' ');
+      if (!text) return toast('这一条没有标签', 'warn');
+      try { await copyText(text); toast('标签已复制', 'ok'); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+  });
+}
+
+async function searchSourceFor(rel) {
+  if (!rel) return toast('请先选择图片', 'warn');
+  sourceSearchState = { rel, results: [] };
+  $('sourceMeta').textContent = '检索中…';
+  $('sourceHint').textContent = '';
+  $('sourceResults').innerHTML = '<div class="source-empty">正在把图片上传到 IQDB 并检索，通常需要几秒…</div>';
+  openModal('sourcePanel');
+  try {
+    const r = await api('/api/provenance/iqdb', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rel }),
+      timeoutMs: 80000
+    });
+    sourceSearchState = { rel, results: r.results || [] };
+    $('sourceMeta').textContent = `${r.results.length} 条结果 · ${Math.round((r.ms || 0) / 1000)}s`;
+    $('sourceHint').textContent = r.note || '';
+    renderSourceResults();
+  } catch (e) {
+    $('sourceMeta').textContent = '';
+    $('sourceResults').innerHTML = `<div class="source-empty">检索失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
 $('btnDupScan').addEventListener('click', async () => {
   if (state.dupScanning) return toast('重复检测正在进行，请稍候', 'warn');
   openModal('dupPanel');
@@ -3276,6 +4209,15 @@ function renderDupGroups(groups, label, ignorable = false) {
       const keeper = g[best];
       const includesKeeper = rels.includes(keeper.rel);
       const deletesAll = rels.length === g.length;
+      const survivors = g.map((it) => it.rel).filter((rel) => !rels.includes(rel));
+      const compactHint = survivors.length === 1
+        ? `本组只剩 ${survivors[0].split('/').pop()}，删除成功后会自动把它改为组内最小序号（目标序号被占用时保持原名）。`
+        : '';
+      const detail = deletesAll
+        ? '本组将没有保留图。图片会移入回收站，可随时恢复；若想留下其中一张，请取消勾选它后再删除。'
+        : (includesKeeper
+          ? `图片会移入回收站，可随时恢复；若想留下推荐保留图，请取消勾选它后再删除。${compactHint}`
+          : compactHint || '图片会移入回收站，可随时恢复。');
       // 勾选里包含推荐保留图时，单独确认一次：这正是“人工筛选”允许的操作
       if (includesKeeper) {
         const ok = await confirmDialog({
@@ -3283,18 +4225,31 @@ function renderDupGroups(groups, label, ignorable = false) {
           message: deletesAll
             ? `将本组 ${rels.length} 张图片全部移入回收站？`
             : `所选包含推荐保留图 ${keeper.name}，仍要删除这 ${rels.length} 张？`,
-          detail: deletesAll
-            ? '本组将没有保留图。图片会移入回收站，可随时恢复；若想留下其中一张，请取消勾选它后再删除。'
-            : '图片会移入回收站，可随时恢复；若想留下推荐保留图，请取消勾选它后再删除。',
+          detail,
           okText: '移入回收站'
         });
         if (!ok) return;
       }
-      const res = await trashPaths(rels, { confirm: !includesKeeper });
-      if (res && res.ok > 0) {
-        sec.remove();
-        syncKeepAllVisibility();
+      const res = await trashPaths(rels, { confirm: !includesKeeper, detail });
+      if (!res || res.ok === 0) return;
+      // 人工删到组内只剩一张时，也把它压回组内最小序号（与“按规则保留”一致）
+      if (survivors.length === 1 && res.fail === 0) {
+        try {
+          const c = await api('/api/duplicates/compact', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ group: g.map((it) => it.rel), keep: survivors[0] })
+          });
+          const cp = c.compact || {};
+          if (cp.renamed) toast(`本组只剩一张，序号已改为 ${cp.keptRel.split('/').pop()}`, 'ok');
+          else if (cp.reason === 'target-occupied') toast('组内最小序号已被同目录其他图片占用，保留图未改名', 'warn');
+        } catch (e) {
+          toast(/404/.test(e.message) ? '服务端版本较旧，重启管理器后即可自动补序号' : `序号整理失败：${e.message}`, 'err');
+        }
       }
+      sec.remove();
+      syncKeepAllVisibility();
+      refreshLibrary();
     });
 
     body.appendChild(sec);
@@ -5192,6 +6147,68 @@ $('btnGitPush').addEventListener('click', runGitPush);
 /* ---------------- 图片库数据加载 ---------------- */
 
 let libPromise = null;
+let metaMigrationRunning = false;
+
+function markMetaMigrated() {
+  try { localStorage.setItem('lti.metaServer', '1'); } catch (e) { /* 忽略 */ }
+}
+
+/** 以服务端标注为准；首次升级时把旧 localStorage 里的标签/Alt 迁移过去 */
+function syncTagAltFromLibrary(rows) {
+  const pending = new Map();
+  const queue = (rel, patch) => {
+    const cur = pending.get(rel) || {};
+    Object.assign(cur, patch);
+    pending.set(rel, cur);
+  };
+  for (const r of rows) {
+    const serverTags = Array.isArray(r.tags) ? r.tags : [];
+    const serverAlt = typeof r.alt === 'string' ? r.alt : '';
+    const localTags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : [];
+    const localAlt = state.alts[r.rel] || '';
+
+    if (serverTags.length) {
+      const merged = legacyTagAlt ? [...new Set([...serverTags, ...localTags])] : serverTags;
+      state.tags[r.rel] = merged;
+      if (merged.length !== serverTags.length) queue(r.rel, { tags: merged });
+    } else if (localTags.length) {
+      state.tags[r.rel] = localTags;
+      queue(r.rel, { tags: localTags });
+    } else {
+      delete state.tags[r.rel];
+    }
+
+    if (serverAlt) state.alts[r.rel] = serverAlt;
+    else if (localAlt) {
+      state.alts[r.rel] = localAlt;
+      queue(r.rel, { alt: localAlt });
+    } else {
+      delete state.alts[r.rel];
+    }
+  }
+  if (!legacyTagAlt) return;
+  if (!pending.size) { markMetaMigrated(); return; }
+  if (metaMigrationRunning) return;
+  metaMigrationRunning = true;
+  const items = [...pending].map(([rel, patch]) => ({ rel, patch }));
+  (async () => {
+    try {
+      for (let i = 0; i < items.length; i += 100) {
+        await api('/api/meta/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: items.slice(i, i + 100) })
+        });
+      }
+      markMetaMigrated();
+      toast(`已把 ${items.length} 张图片的本地标签/Alt 迁移到服务端`, 'ok');
+    } catch (e) {
+      toast(`标签/Alt 迁移失败：${e.message}（下次加载会自动重试）`, 'err');
+    } finally {
+      metaMigrationRunning = false;
+    }
+  })();
+}
 
 function refreshLibrary() {
   if (libPromise) return libPromise;
@@ -5205,6 +6222,7 @@ function refreshLibrary() {
     try {
       const [list, st] = await Promise.all([api('/api/images'), api('/api/stats')]);
       state.libAll = list;
+      syncTagAltFromLibrary(list);
       state.catCounts = st;
       updateThemeDatalist();
       renderCatChips();
@@ -5234,23 +6252,41 @@ function isTypingTarget(el) {
 }
 
 document.addEventListener('keydown', (e) => {
+  // 上传队列图片预览：最上层浮层
+  if (!$('queuePreview').hidden) {
+    if (e.key === 'Escape') { e.preventDefault(); closeQueuePreview(); return; }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); stepQueuePreview(-1); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); stepQueuePreview(1); return; }
+    return;
+  }
+
   // 右键菜单优先收回
   if (!$('cellMenu').hidden && e.key === 'Escape') { e.preventDefault(); closeCellMenu(); return; }
   if (!$('treeMenu').hidden && e.key === 'Escape') { e.preventDefault(); closeTreeMenu(); return; }
 
-  // 模态框优先：同级可能叠加（顺序面板 + 交换面板），Esc/Tab 只作用于最上层
-  const openModals = [...document.querySelectorAll('.modal')].filter((m) => !m.hidden);
-  const openModalEl = openModals[openModals.length - 1];
-  if (openModalEl) {
-    if (e.key === 'Escape') { e.preventDefault(); closeModal(openModalEl.id); }
-    else if (e.key === 'Tab') trapFocus(openModalEl, e);
+  // 按实际层叠顺序决定 Esc/Tab 作用于谁：灯箱和弹窗可能互相叠加
+  // （弹窗从灯箱打开时盖住灯箱；在面板里预览大图时灯箱又盖住面板）
+  let topModal = null;
+  for (const m of document.querySelectorAll('.modal')) {
+    if (m.hidden) continue;
+    const z = parseInt(getComputedStyle(m).zIndex, 10) || 0;
+    if (!topModal || z >= topModal.z) topModal = { el: m, z };
+  }
+  const lb = $('lightbox');
+  const lbOpen = !lb.hidden;
+  const lbZ = lbOpen ? (parseInt(getComputedStyle(lb).zIndex, 10) || 0) : -1;
+  const lbOnTop = lbOpen && (!topModal || lbZ >= topModal.z);
+
+  if (topModal && !lbOnTop) {
+    if (e.key === 'Escape') { e.preventDefault(); closeModal(topModal.el.id); }
+    else if (e.key === 'Tab') trapFocus(topModal.el, e);
     return;
   }
 
   // 灯箱
-  if (!$('lightbox').hidden) {
+  if (lbOnTop) {
     if (isTypingTarget(e.target) && e.key !== 'Escape' && e.key !== 'Tab') return;
-    if (e.key === 'Tab') { trapFocus($('lightbox'), e); return; }
+    if (e.key === 'Tab') { trapFocus(lb, e); return; }
     else if (e.key === 'Escape') { e.preventDefault(); closeLightbox(); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); lbStep(-1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); lbStep(1); }
@@ -5433,6 +6469,10 @@ $('cellMenu').addEventListener('click', async (e) => {
       }
     } else if (btn.dataset.act === 'preview') {
       openLightbox(rel);
+    } else if (btn.dataset.act === 'dup') {
+      await scanDuplicatesFor(rel);
+    } else if (btn.dataset.act === 'source') {
+      await searchSourceFor(rel);
     } else if (btn.dataset.act === 'download') {
       if (multi) {
         await downloadZip(rels);

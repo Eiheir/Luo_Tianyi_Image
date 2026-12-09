@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const kAppVersion = '1.0.7';
+const kAppVersion = '1.1.0';
 
 // 特供构建：通过 --dart-define 注入默认配置；普通构建不启用。
 const bool kSeedConfig = bool.fromEnvironment('LTY_SEED_CONFIG');

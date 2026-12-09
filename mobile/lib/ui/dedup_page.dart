@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/format.dart';
 import '../core/settings.dart';
 import '../data/dedup_service.dart';
+import '../data/fingerprint_store.dart';
 import '../data/manage_service.dart';
 import '../data/manifest.dart';
 import '../providers.dart';
@@ -45,7 +46,11 @@ class _DedupPageState extends ConsumerState<DedupPage> {
 
   DedupService _service() {
     final settings = ref.read(settingsProvider).valueOrNull!;
-    return DedupService(settings: settings, cdn: ref.read(cdnApiProvider));
+    return DedupService(
+      settings: settings,
+      cdn: ref.read(cdnApiProvider),
+      fingerprints: ref.read(fingerprintStoreProvider),
+    );
   }
 
   void _runExact() {
