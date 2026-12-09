@@ -7,6 +7,7 @@
   <link rel="icon" href="brand-icon.png?v=2" />
   <meta name="theme-color" content="#66ccff" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="features.css" />
 </head>
 <body>
   <!-- ============================================================
@@ -124,6 +125,23 @@
                    accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.avif,.heic,.heif" />
             <input type="file" id="folderInput" webkitdirectory directory multiple hidden
                    accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.avif,.heic,.heif" />
+          </div>
+
+          <div class="card options">
+            <h3 class="card-title">远程 / 文件夹导入</h3>
+            <div class="import-grid">
+              <label class="opt">
+                <span class="opt-label">图片 URL</span>
+                <input type="url" id="importUrl" placeholder="https://example.com/image.jpg" />
+              </label>
+              <button class="btn small primary" id="btnImportUrl" type="button">从 URL 导入</button>
+              <label class="opt">
+                <span class="opt-label">服务器文件夹绝对路径</span>
+                <input type="text" id="importFolder" placeholder="D:\\待导入\\2026-12" />
+              </label>
+              <button class="btn small" id="btnImportFolder" type="button">扫描并导入</button>
+            </div>
+            <div class="muted" id="importStatus" style="font-size:11.5px;margin-top:6px"></div>
           </div>
 
           <div class="card options">
@@ -269,6 +287,18 @@
                 <option value="2560">≥ 2560 px</option>
                 <option value="3840">≥ 3840 px</option>
               </select>
+              <select id="colorFilter" class="mini-select" aria-label="按主色调筛选" title="按图片整体主色调筛选；首次使用会分析缩略图">
+                <option value="">全部颜色</option>
+                <option value="red">红色</option>
+                <option value="orange">橙色</option>
+                <option value="yellow">黄色</option>
+                <option value="green">绿色</option>
+                <option value="cyan">青色</option>
+                <option value="blue">蓝色</option>
+                <option value="purple">紫色</option>
+                <option value="pink">粉色</option>
+                <option value="mono">黑白灰</option>
+              </select>
               <button class="btn small ghost" id="btnClearFilters" type="button" hidden>
                 <svg class="icon sm" aria-hidden="true"><use href="#i-close"></use></svg><span>清除筛选</span>
               </button>
@@ -288,6 +318,15 @@
               </button>
               <button class="btn small ghost" id="btnTrash" type="button">
                 <svg class="icon sm" aria-hidden="true"><use href="#i-trash"></use></svg><span>回收站</span>
+              </button>
+              <button class="btn small ghost" id="btnLinkCheck" type="button" title="检测选中图片的 CDN / Raw 链接是否可访问；未选择时检测当前筛选">
+                <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>链接体检</span>
+              </button>
+              <button class="btn small ghost" id="btnTimeline" type="button" title="按月份浏览时间线">
+                <svg class="icon sm" aria-hidden="true"><use href="#i-clock"></use></svg><span>时间线</span>
+              </button>
+              <button class="btn small ghost" id="btnCollections" type="button" title="保存或应用常用筛选方案">
+                <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>筛选方案</span>
               </button>
               <span class="flex-sp"></span>
               <span class="toolbar-sep" aria-hidden="true"></span>
@@ -339,6 +378,12 @@
         </button>
         <button class="btn small" id="btnZipSel" type="button" title="把选中图片打包为 ZIP 下载">
           <svg class="icon sm" aria-hidden="true"><use href="#i-zip"></use></svg><span>打包下载</span>
+        </button>
+        <button class="btn small" id="btnCompareSel" type="button" title="选择两张图片进行滑动对比">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-eye"></use></svg><span>对比</span>
+        </button>
+        <button class="btn small" id="btnAltSel" type="button" title="批量填写图片描述（Alt），支持模板">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>描述</span>
         </button>
         <span class="bulk-divider"></span>
         <button class="btn small" id="btnRotateSel" type="button" title="修正图片物理方向；方向变化时可自动归到正确分类">
@@ -413,6 +458,109 @@
     </div>
   </div>
 
+  <!-- ============ 弹窗：图片对比 ============ -->
+  <div class="modal" id="comparePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="compareTitle">
+      <div class="modal-head">
+        <h3 id="compareTitle">图片对比</h3>
+        <span class="muted" id="compareMeta"></span>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="comparePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="compareBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：批量描述 ============ -->
+  <div class="modal" id="batchAltPanel" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="batchAltTitle">
+      <div class="modal-head">
+        <h3 id="batchAltTitle">批量描述 <span class="muted" id="batchAltMeta"></span></h3>
+        <button class="icon-btn" data-close="batchAltPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="batch-alt-presets" aria-label="描述模板快捷方式">
+          <button class="btn small ghost" type="button" data-batch-alt-preset="{stem}">文件名</button>
+          <button class="btn small ghost" type="button" data-batch-alt-preset="{category} · {stem}">分类 + 文件名</button>
+          <button class="btn small ghost" type="button" data-batch-alt-preset="{dir} · {stem}">目录 + 文件名</button>
+        </div>
+        <label class="opt">
+          <span class="opt-label">描述模板（最多 200 字）</span>
+          <textarea id="batchAltTemplate" class="batch-alt-input" rows="3" maxlength="200"
+            placeholder="例如：{category} · {stem}"></textarea>
+        </label>
+        <p class="batch-alt-hint">
+          可用变量：<code>{stem}</code> 不含扩展名 · <code>{name}</code> 文件名 ·
+          <code>{dir}</code> 目录 · <code>{category}</code> 分类 ·
+          <code>{index}</code> 选中序号 · <code>{total}</code> 总数 ·
+          <code>{width}</code> / <code>{height}</code> 像素 · <code>{date}</code> 修改日期
+        </p>
+        <label class="opt-check batch-alt-same">
+          <input type="checkbox" id="batchAltSame" />
+          <span>所有选中图片使用同一段描述（不解析模板）</span>
+        </label>
+        <label class="opt-check batch-alt-same">
+          <input type="checkbox" id="batchAltSkipExisting" checked />
+          <span>仅填充还没有描述的图片（不覆盖已有描述）</span>
+        </label>
+        <div class="batch-alt-preview" id="batchAltPreview" aria-live="polite"></div>
+        <div class="form-msg" id="batchAltMsg" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost danger" id="btnBatchAltClear" type="button">清空所选描述</button>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="batchAltPanel" type="button">取消</button>
+        <button class="btn primary" id="btnBatchAltApply" type="button">应用描述</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：时间线 ============ -->
+  <div class="modal" id="timelinePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="timelineTitle">
+      <div class="modal-head">
+        <h3 id="timelineTitle">时间线 <span class="muted" id="timelineMeta"></span></h3>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="timelinePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="timelineBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：链接体检 ============ -->
+  <div class="modal" id="linkCheckPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="linkCheckTitle">
+      <div class="modal-head">
+        <h3 id="linkCheckTitle">链接体检 <span class="muted" id="linkCheckMeta"></span></h3>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="linkCheckPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="linkCheckBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：筛选方案 ============ -->
+  <div class="modal" id="collectionsPanel" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="collectionsTitle">
+      <div class="modal-head">
+        <h3 id="collectionsTitle">筛选方案</h3>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="collectionsPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="collectionsBody"></div>
+    </div>
+  </div>
+
   <!-- ============ 弹窗：回收站 ============ -->
   <div class="modal" id="trashPanel" hidden>
     <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="trashTitle">
@@ -453,6 +601,11 @@
       <div class="modal-body">
         <div class="callout" id="gitAheadInfo" hidden></div>
         <div class="git-changes" id="gitChanges"></div>
+        <div class="git-conflict-head">
+          <button class="btn small ghost" id="btnGitConflicts" type="button">检查 Git 冲突</button>
+          <span class="muted" id="gitConflictMeta"></span>
+        </div>
+        <div class="git-conflicts" id="gitConflicts" hidden></div>
         <label class="opt" style="margin-top:14px">
           <span class="opt-label">提交说明（可选，最多 120 字）</span>
           <input type="text" id="gitMessage" maxlength="120" placeholder="例如：新增 10 月壁纸 / 清理重复图" />
@@ -521,6 +674,21 @@
             <input type="checkbox" id="setPurgeCdn" />
             <span>同步后主动刷新 jsDelivr 缓存（覆盖旧文件时有用，纯新增无意义）</span>
           </label>
+        </div>
+        <h3 class="card-title settings-sec">图床配置档案</h3>
+        <div class="opt-grid">
+          <label class="opt">
+            <span class="opt-label">已保存档案</span>
+            <select id="profileSelect"><option value="">加载中…</option></select>
+          </label>
+          <label class="opt">
+            <span class="opt-label">新档案名称</span>
+            <input type="text" id="profileName" maxlength="40" placeholder="例如：主图床 / 备用仓库" />
+          </label>
+          <div class="opt full profile-actions">
+            <button class="btn small" id="btnProfileSave" type="button">保存当前配置为档案</button>
+            <button class="btn small primary" id="btnProfileApply" type="button">应用选中档案</button>
+          </div>
         </div>
         <h3 class="card-title settings-sec">安全与外部接入</h3>
         <div class="opt-grid">
@@ -914,6 +1082,10 @@
       <button class="lb-btn" id="lbDownload" type="button" title="下载原图" aria-label="下载原图"><svg class="icon"><use href="#i-download"></use></svg></button>
       <button class="lb-btn" id="lbOpen" type="button" title="在新标签打开原图" aria-label="在新标签打开原图"><svg class="icon"><use href="#i-external"></use></svg></button>
       <button class="lb-btn" id="lbInfoBtn" type="button" title="图片信息（I）" aria-label="图片信息"><svg class="icon"><use href="#i-info"></use></svg></button>
+      <button class="lb-btn" id="lbSimilar" type="button" title="查找相似图片" aria-label="查找相似图片"><svg class="icon"><use href="#i-search"></use></svg></button>
+      <button class="lb-btn" id="lbTag" type="button" title="编辑标签" aria-label="编辑标签">#</button>
+      <button class="lb-btn" id="lbAlt" type="button" title="编辑 Alt 替代文本" aria-label="编辑 Alt 替代文本">Alt</button>
+      <button class="lb-btn" id="lbSlideshow" type="button" title="幻灯片播放" aria-label="幻灯片播放"><svg class="icon"><use href="#i-eye"></use></svg></button>
       <button class="lb-btn" id="lbClose" type="button" title="关闭（Esc）" aria-label="关闭预览"><svg class="icon"><use href="#i-close"></use></svg></button>
     </div>
     <button class="lb-nav lb-prev" id="lbPrev" type="button" title="上一张（←）" aria-label="上一张">‹</button>
@@ -939,6 +1111,18 @@
         <svg class="icon sm" aria-hidden="true"><use href="#i-trash"></use></svg><span>移入回收站</span>
       </button>
     </div>
+    <div class="lb-slideshow-bar" id="lbSlideshowBar" hidden>
+      <span>幻灯片播放中</span>
+      <label>间隔
+        <select id="lbSsInterval">
+          <option value="3000">3 秒</option>
+          <option value="5000" selected>5 秒</option>
+          <option value="8000">8 秒</option>
+        </select>
+      </label>
+      <label class="opt-check inline"><input type="checkbox" id="lbSsRandom" /><span>随机</span></label>
+      <button class="btn small" id="lbSsStop" type="button">停止</button>
+    </div>
     <!-- 灯箱图片信息侧栏：尺寸 / 体积 / 时间 / 各格式链接一键复制 -->
     <aside class="lb-info" id="lbInfo" hidden>
       <div class="lb-info-head">
@@ -957,5 +1141,6 @@
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
   <script src="app.js"></script>
+  <script src="features.js"></script>
 </body>
 </html>

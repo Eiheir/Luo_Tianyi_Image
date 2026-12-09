@@ -16,6 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
+const sharp = require('sharp');
 
 const { loadConfig, safeJoinImage, ASSET_ROOT } = require('./core/config');
 const classify = require('./core/classify');
@@ -311,7 +312,143 @@ async function handleExternalUpload(req, res) {
 
 app.post('/api/external/upload', wrap(externalUploadHandler));
 
-/* ---------- 图库查询 / 统计 / 预览 ---------- */
+/* ---------- 图床配置档案 ---------- */
+const PROFILES_FILE = path.join(cfg._paths.moduleRoot, 'profiles.json');
+
+async function readProfilesFile() {
+  try {
+    const raw = JSON.parse(await fsp.readFile(PROFILES_FILE, 'utf8'));
+    return {
+      profiles: Array.isArray(raw.profiles) ? raw.profiles : [],
+      active: typeof raw.active === 'string' ? raw.active : ''
+    };
+  } catch (e) {
+    return { profiles: [], active: '' };
+  }
+}
+
+async function writeProfilesFile(data) {
+  await fsp.writeFile(PROFILES_FILE, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function currentProfileSnapshot(name) {
+  return {
+    name,
+    repo: { ...cfg.repo },
+    imageRoot: cfg.imageRoot,
+    classify: { ...cfg.classify },
+    linkFormat: cfg.linkFormat
+  };
+}
+
+app.get('/api/profiles', wrap(async (req, res) => {
+  const data = await readProfilesFile();
+  ok(res, {
+    active: data.active,
+    profiles: data.profiles.map((p) => ({
+      name: p.name,
+      repo: p.repo,
+      imageRoot: p.imageRoot,
+      linkFormat: p.linkFormat
+    })),
+    current: {
+      repo: cfg.repo,
+      imageRoot: cfg.imageRoot,
+      linkFormat: cfg.linkFormat
+    }
+  });
+}));
+
+app.post('/api/profiles/save', wrap(async (req, res) => {
+  const name = String((req.body && req.body.name) || '').trim().slice(0, 40);
+  if (!name) return fail(res, 400, '请填写档案名称');
+  const data = await readProfilesFile();
+  const profile = currentProfileSnapshot(name);
+  const i = data.profiles.findIndex((p) => p.name === name);
+  if (i >= 0) data.profiles[i] = profile;
+  else data.profiles.push(profile);
+  data.active = name;
+  await writeProfilesFile(data);
+  ok(res, { profiles: data.profiles, active: data.active });
+}));
+
+app.post('/api/profiles/apply', wrap(async (req, res) => {
+  const name = String((req.body && req.body.name) || '').trim();
+  if (!name) return fail(res, 400, '请选择档案');
+  const data = await readProfilesFile();
+  const p = data.profiles.find((x) => x.name === name);
+  if (!p) return fail(res, 404, '档案不存在');
+  cfg.repo = { ...cfg.repo, ...(p.repo || {}) };
+  cfg.imageRoot = String(p.imageRoot || cfg.imageRoot).replace(/\\/g, '/');
+  cfg.classify = { ...cfg.classify, ...(p.classify || {}) };
+  cfg.linkFormat = p.linkFormat || cfg.linkFormat;
+  cfg._paths.imageRoot = path.resolve(cfg._paths.repoRoot, cfg.imageRoot);
+  index = await dedup.loadIndex(cfg);
+  scanCache.promise = null;
+  scanCache.at = 0;
+  scanCache.inFlight = null;
+  dupScanCache = { key: '', data: null };
+  await fsp.mkdir(cfg._paths.imageRoot, { recursive: true }).catch(() => {});
+
+  // 把当前档案写回 config.json，重启后仍是同一套图床
+  const configFile = path.join(cfg._paths.moduleRoot, 'config.json');
+  let raw = {};
+  try { raw = JSON.parse(await fsp.readFile(configFile, 'utf8')); } catch (e) { raw = {}; }
+  raw.repo = cfg.repo;
+  raw.imageRoot = cfg.imageRoot;
+  raw.classify = cfg.classify;
+  raw.linkFormat = cfg.linkFormat;
+  await fsp.writeFile(configFile, JSON.stringify(raw, null, 2), 'utf8');
+  data.active = name;
+  await writeProfilesFile(data);
+  await history.record(cfg, 'settings', `切换图床档案：${name}`, { archive: true });
+  ok(res, { active: name, repo: cfg.repo, imageRoot: cfg.imageRoot });
+}));
+
+/* ---------- 图片库查询 / 统计 / 预览 ---------- */
+
+/**
+ * 主色调缓存（按 rel + mtime + size 失效）。颜色分析需要逐张解码缩略图，
+ * 结果落盘复用，避免每次打开颜色筛选都重算整个图库。
+ */
+const colorCacheFile = path.join(cfg._paths.cacheDir, 'colors.json');
+let colorCache = null;
+let colorSaveChain = Promise.resolve();
+
+async function loadColorCache() {
+  if (colorCache) return colorCache;
+  try {
+    const obj = JSON.parse(await fsp.readFile(colorCacheFile, 'utf8'));
+    colorCache = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch (e) {
+    colorCache = {};
+  }
+  return colorCache;
+}
+
+function saveColorCache() {
+  const snapshot = JSON.stringify(colorCache || {});
+  colorSaveChain = colorSaveChain.then(async () => {
+    await fsp.mkdir(cfg._paths.cacheDir, { recursive: true });
+    const tmp = colorCacheFile + '.tmp';
+    await fsp.writeFile(tmp, snapshot, 'utf8');
+    await fsp.rename(tmp, colorCacheFile);
+  }).catch(() => {});
+  return colorSaveChain;
+}
+
+/** 用缩略图缩到 1×1 得到整体平均色；透明背景按白底处理，避免 PNG 变成黑色 */
+async function averageColorOf(cfg, rel) {
+  const buf = await storage.makeThumbnail(cfg, rel, 96);
+  const raw = await sharp(buf)
+    .flatten({ background: '#ffffff' })
+    .resize(1, 1, { fit: 'fill' })
+    .removeAlpha()
+    .raw()
+    .toBuffer();
+  if (raw.length < 3) throw new Error('无法读取颜色');
+  return '#' + [raw[0], raw[1], raw[2]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+}
 
 app.get('/api/images', wrap(async (req, res) => {
   // 复用带 TTL 的扫描结果：与 /api/stats 并发时只扫一次库，消除重复 stat 与索引竞态
@@ -320,6 +457,52 @@ app.get('/api/images', wrap(async (req, res) => {
     category: req.query.category, format: req.query.format, q: req.query.q,
     minSize: req.query.minSize, minWidth: req.query.minWidth
   }));
+}));
+
+// 批量分析图片主色调：前端做颜色筛选时按批调用，结果按文件版本缓存
+app.post('/api/colors', wrap(async (req, res) => {
+  const raw = req.body && req.body.rels;
+  if (!Array.isArray(raw)) return fail(res, 400, '缺少图片列表');
+  const rels = [...new Set(raw.map((v) => String(v || '')).filter(Boolean))];
+  if (!rels.length) return fail(res, 400, '缺少图片列表');
+  if (rels.length > 500) return fail(res, 400, '一次最多分析 500 张图片');
+
+  await getIndex();
+  const cache = await loadColorCache();
+  const colors = {};
+  const failed = {};
+  let analyzed = 0;
+  let cached = 0;
+  let changed = false;
+
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(6, rels.length) }, async () => {
+    for (;;) {
+      const i = cursor++;
+      if (i >= rels.length) return;
+      const rel = rels[i];
+      const it = index.items[rel];
+      if (!it) { failed[rel] = '图片不在索引中'; continue; }
+      const hit = cache[rel];
+      if (hit && hit.mtime === it.mtime && hit.size === it.size && hit.color) {
+        colors[rel] = hit.color;
+        cached += 1;
+        continue;
+      }
+      try {
+        const color = await averageColorOf(cfg, rel);
+        cache[rel] = { mtime: it.mtime, size: it.size, color };
+        colors[rel] = color;
+        analyzed += 1;
+        changed = true;
+      } catch (e) {
+        failed[rel] = e.message || '颜色分析失败';
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (changed) await saveColorCache();
+  ok(res, { colors, failed, analyzed, cached });
 }));
 
 app.get('/api/stats', wrap(async (req, res) => {
@@ -621,6 +804,167 @@ app.post('/api/links/export', wrap(async (req, res) => {
   });
   const text = links.exportLinks(cfg, rows, linkType || cfg.linkFormat, format || 'txt');
   ok(res, { text, count: rows.length });
+}));
+
+/* ---------- 链接体检 ---------- */
+async function probeUrl(url) {
+  const started = Date.now();
+  const timeout = () => AbortSignal.timeout(8000);
+  try {
+    let r = await fetch(url, { method: 'HEAD', signal: timeout(), redirect: 'follow' });
+    if (r.status === 405 || r.status === 403 || r.status === 501) {
+      r = await fetch(url, { headers: { Range: 'bytes=0-0' }, signal: timeout(), redirect: 'follow' });
+    }
+    return { url, ok: r.ok || r.status === 206, status: r.status, ms: Date.now() - started };
+  } catch (e) {
+    return { url, ok: false, error: e.message, ms: Date.now() - started };
+  }
+}
+
+app.post('/api/links/check', wrap(async (req, res) => {
+  const rels = Array.isArray(req.body && req.body.rels)
+    ? req.body.rels.filter((r) => typeof r === 'string' && r.trim()).slice(0, 200)
+    : [];
+  if (!rels.length) return fail(res, 400, '未指定图片');
+  const type = ['jsdelivr', 'fastly', 'testingcf', 'gcore', 'raw'].includes(req.body.type)
+    ? req.body.type
+    : cfg.linkFormat;
+  const results = new Array(rels.length);
+  let cursor = 0;
+  async function worker() {
+    while (true) {
+      const i = cursor++;
+      if (i >= rels.length) return;
+      const rel = rels[i];
+      if (!safeJoinImage(cfg, rel)) {
+        results[i] = { rel, ok: false, error: '非法路径' };
+        continue;
+      }
+      let url;
+      try { url = links.buildLink(cfg, rel, type); }
+      catch (e) { results[i] = { rel, ok: false, error: e.message }; continue; }
+      results[i] = { rel, ...(await probeUrl(url)) };
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, rels.length) }, worker));
+  ok(res, { results, okCount: results.filter((r) => r.ok).length, total: results.length });
+}));
+
+/* ---------- URL 导入 / 文件夹导入 ---------- */
+function isPrivateHost(hostname) {
+  // Node 的 URL.hostname 对 IPv6 会保留方括号（如 "[::1]"），先去掉再判断
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '::' || h === '0.0.0.0' || h.startsWith('fe80:') || /^f[cd][0-9a-f]{2}:/i.test(h)) return true;
+  if (/^::ffff:(127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m = h.match(/^172\.(\d+)\./);
+  return !!(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+}
+
+function importOptions() {
+  return {
+    category: 'auto',
+    convert: 'keep',
+    quality: cfg.upload.quality,
+    onDuplicate: 'skip',
+    stripMeta: true
+  };
+}
+
+app.post('/api/import/url', wrap(async (req, res) => {
+  const raw = String((req.body && req.body.url) || '').trim();
+  let u;
+  try { u = new URL(raw); } catch (e) { return fail(res, 400, 'URL 格式不正确'); }
+  if (!['http:', 'https:'].includes(u.protocol)) return fail(res, 400, '仅支持 http/https URL');
+  if (isPrivateHost(u.hostname)) return fail(res, 400, '不允许导入本机或内网地址');
+  const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
+  let response;
+  try {
+    response = await fetch(u, { signal: AbortSignal.timeout(60000), redirect: 'follow' });
+  } catch (e) {
+    return fail(res, 502, `下载失败：${e.message}`);
+  }
+  if (!response.ok) return fail(res, 502, `下载失败（HTTP ${response.status}）`);
+  const len = Number(response.headers.get('content-length') || 0);
+  if (len > maxBytes) return fail(res, 413, `文件超过 ${cfg.upload.maxFileMB} MB`);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!buffer.length) return fail(res, 400, '下载内容为空');
+  if (buffer.length > maxBytes) return fail(res, 413, `文件超过 ${cfg.upload.maxFileMB} MB`);
+
+  const mimeExt = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp',
+    'image/gif': 'gif', 'image/bmp': 'bmp', 'image/avif': 'avif',
+    'image/heic': 'heic', 'image/heif': 'heif'
+  };
+  const allowed = new Set(cfg.naming.allowedExt.map((x) => x.toLowerCase()));
+  let ext = (path.extname(u.pathname) || '').slice(1).toLowerCase();
+  if (!allowed.has(ext)) {
+    ext = mimeExt[String(response.headers.get('content-type') || '').split(';')[0].trim()] || '';
+  }
+  if (!ext) return fail(res, 415, '无法识别图片格式');
+  let base = 'url-image';
+  try { base = decodeURIComponent(path.basename(u.pathname)) || base; } catch (e) { /* 保留默认名 */ }
+  if (!path.extname(base)) base += '.' + ext;
+  const tmpPath = path.join(cfg._paths.tmpDir, `url-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`);
+  await fsp.writeFile(tmpPath, buffer);
+  try {
+    const { results, summary } = await withProcessLock(() =>
+      uploader.processBatch(cfg, index, [{ tmpPath, originalName: base }], importOptions())
+    );
+    await history.record(cfg, 'upload',
+      `URL 导入 ${base}：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
+      { via: 'url', url: u.href });
+    ok(res, { results, summary });
+  } catch (e) {
+    await fsp.unlink(tmpPath).catch(() => {});
+    throw e;
+  }
+}));
+
+app.post('/api/import/folder', wrap(async (req, res) => {
+  const raw = String((req.body && req.body.path) || '').trim();
+  if (!raw) return fail(res, 400, '请填写服务器上的文件夹绝对路径');
+  const dir = path.resolve(raw);
+  let st;
+  try { st = await fsp.stat(dir); } catch (e) { return fail(res, 404, '文件夹不存在'); }
+  if (!st.isDirectory()) return fail(res, 400, '不是文件夹');
+  const allowed = new Set(cfg.naming.allowedExt.map((x) => x.toLowerCase()));
+  const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+  catch (e) { return fail(res, 403, `无法读取文件夹：${e.message}`); }
+  const candidates = [];
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const ext = path.extname(ent.name).slice(1).toLowerCase();
+    if (!allowed.has(ext)) continue;
+    const src = path.join(dir, ent.name);
+    const s = await fsp.stat(src).catch(() => null);
+    if (!s || s.size > maxBytes) continue;
+    candidates.push({ src, name: ent.name });
+    if (candidates.length >= (Number(cfg.upload.maxBatchFiles) || 200)) break;
+  }
+  if (!candidates.length) return fail(res, 400, '文件夹里没有可导入的图片');
+  const files = [];
+  try {
+    for (const item of candidates) {
+      const tmpPath = path.join(cfg._paths.tmpDir,
+        `folder-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${path.extname(item.name).toLowerCase()}`);
+      await fsp.copyFile(item.src, tmpPath);
+      files.push({ tmpPath, originalName: item.name });
+    }
+    const { results, summary } = await withProcessLock(() =>
+      uploader.processBatch(cfg, index, files, importOptions())
+    );
+    await history.record(cfg, 'upload',
+      `文件夹导入 ${candidates.length} 个：成功 ${summary.ok} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`,
+      { via: 'folder', dir });
+    ok(res, { results, summary });
+  } catch (e) {
+    for (const f of files) await fsp.unlink(f.tmpPath).catch(() => {});
+    throw e;
+  }
 }));
 
 /* ---------- 打包下载（ZIP，stored 无压缩流式输出） ----------
@@ -970,6 +1314,86 @@ app.post('/api/rename-theme', wrap(async (req, res) => {
   ok(res, result);
 }));
 
+/**
+ * 撤销重命名：把当前路径批量还原为旧路径。用于移动分类 / 编号规整 / 手动排序后的
+ * 一键回退。采用"先全部移到临时名、再落到目标名"的两阶段改名，支持编号互换等环形映射；
+ * 目标被非本批次文件占用时整批拒绝，绝不覆盖现有图片。
+ */
+app.post('/api/undo/rename', wrap(async (req, res) => {
+  const raw = req.body && req.body.pairs;
+  if (!Array.isArray(raw) || raw.length === 0) return fail(res, 400, '缺少撤销映射');
+  if (raw.length > 2000) return fail(res, 400, '一次最多撤销 2000 个文件');
+
+  const pairs = [];
+  const seenFrom = new Set();
+  const seenTo = new Set();
+  for (const item of raw) {
+    const from = String((item && item.from) || '');
+    const to = String((item && item.to) || '');
+    if (!from || !to || from === to) continue;
+    const fromAbs = safeJoinImage(cfg, from);
+    const toAbs = safeJoinImage(cfg, to);
+    if (!fromAbs || !toAbs) return fail(res, 400, `非法路径：${from} → ${to}`);
+    if (seenFrom.has(fromAbs) || seenTo.has(toAbs)) return fail(res, 400, '撤销映射存在重复路径');
+    seenFrom.add(fromAbs);
+    seenTo.add(toAbs);
+    pairs.push({ from, to, fromAbs, toAbs, temp: '' });
+  }
+  if (!pairs.length) return fail(res, 400, '撤销映射为空');
+
+  const result = await withProcessLock(async () => {
+    const fromSet = new Set(pairs.map((p) => p.fromAbs));
+    // 预检：源文件必须存在；目标位置被占用时必须正好是本批次即将移走的源文件
+    for (const p of pairs) {
+      const src = await fsp.stat(p.fromAbs).catch(() => null);
+      if (!src || !src.isFile()) return { ok: false, status: 409, error: `源文件不存在：${p.from}` };
+      const dst = await fsp.stat(p.toAbs).catch(() => null);
+      if (dst && !fromSet.has(p.toAbs)) {
+        return { ok: false, status: 409, error: `目标位置已被占用，无法撤销：${p.to}` };
+      }
+    }
+
+    try {
+      // 第一阶段：全部移走，释放所有旧路径（支持 0003↔0005 这类互换）
+      for (const p of pairs) {
+        await fsp.mkdir(path.dirname(p.toAbs), { recursive: true });
+        const temp = `${p.fromAbs}.undo-${crypto.randomBytes(4).toString('hex')}`;
+        await fsp.rename(p.fromAbs, temp);
+        p.temp = temp;
+      }
+      // 第二阶段：落到旧路径
+      for (const p of pairs) {
+        await fsp.rename(p.temp, p.toAbs);
+        p.temp = '';
+        p.done = true;
+      }
+      return { ok: true };
+    } catch (e) {
+      // 尽力回滚：已到位的先退回临时名，再把全部临时名退回源路径
+      for (const p of pairs) {
+        if (p.done) {
+          await fsp.rename(p.toAbs, `${p.fromAbs}.undo-${crypto.randomBytes(4).toString('hex')}`)
+            .then((tmp) => { p.temp = tmp; p.done = false; })
+            .catch(() => {});
+        }
+      }
+      for (const p of pairs) {
+        if (p.temp) await fsp.rename(p.temp, p.fromAbs).catch(() => {});
+      }
+      return { ok: false, status: 500, error: `撤销失败：${e.message}` };
+    }
+  });
+
+  if (!result.ok) return fail(res, result.status || 500, result.error);
+  // 全量重扫（图库通常 <2000 张，耗时可接受），确保索引与磁盘完全一致
+  const scan = await dedup.scanLibrary(cfg, { deep: false });
+  index.items = scan.items;
+  await dedup.saveIndex(cfg, index);
+  await dedup.pruneIgnorePairs(cfg, index);
+  await history.record(cfg, 'undo', `撤销重命名/移动 ${pairs.length} 张`);
+  ok(res, { restored: pairs.length });
+}));
+
 /* ---------- 设置（持久化到 config.json 的白名单字段） ---------- */
 
 app.get('/api/settings', wrap(async (req, res) => {
@@ -1008,6 +1432,12 @@ app.get('/api/git/status', wrap(async (req, res) => {
     });
   }
   ok(res, { enabled: true, ...(await gitops.status(cfg)) });
+}));
+
+// 冲突检查：只读列出未解决冲突与进行中的 merge/rebase，供同步失败后排查
+app.get('/api/git/conflicts', wrap(async (req, res) => {
+  if (cfg.git.enabled === false) return fail(res, 403, '同步功能已在配置中关闭');
+  ok(res, await gitops.conflicts(cfg));
 }));
 
 app.post('/api/git/sync', wrap(async (req, res) => {

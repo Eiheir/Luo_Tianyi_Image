@@ -331,4 +331,34 @@ async function listChangedFiles() {
   return out.split('\n').map((s) => s.trim()).filter(Boolean);
 }
 
-module.exports = { status, sync, pushOnly };
+/**
+ * 冲突检查：同步 / rebase 被中断后，列出尚未解决的冲突文件与进行中的操作。
+ * 只读，不会自动解决冲突或改动工作区。
+ */
+async function conflicts(cfg) {
+  const root = cfg._paths.repoRoot;
+  const { err, stdout, stderr } = await run(root, ['-c', 'core.quotePath=false', 'status', '--porcelain', '-uall'], 15000);
+  if (err) return { ok: false, error: stderr || err.message, files: [], inProgress: [] };
+
+  // porcelain 冲突码：DD/AU/UD/UA/DU/AA/UU
+  const files = [];
+  for (const line of stdout.split('\n')) {
+    if (line.length < 4) continue;
+    const code = line.slice(0, 2);
+    if (!/^(DD|AU|UD|UA|DU|AA|UU)$/.test(code)) continue;
+    files.push({ code, path: line.slice(3).trim() });
+  }
+
+  const fs = require('fs');
+  const path = require('path');
+  const gitDir = path.join(root, '.git');
+  const inProgress = [];
+  if (fs.existsSync(path.join(gitDir, 'MERGE_HEAD'))) inProgress.push('merge');
+  if (fs.existsSync(path.join(gitDir, 'rebase-merge')) || fs.existsSync(path.join(gitDir, 'rebase-apply'))) inProgress.push('rebase');
+  if (fs.existsSync(path.join(gitDir, 'CHERRY_PICK_HEAD'))) inProgress.push('cherry-pick');
+  if (fs.existsSync(path.join(gitDir, 'REVERT_HEAD'))) inProgress.push('revert');
+
+  return { ok: true, files, inProgress };
+}
+
+module.exports = { status, sync, pushOnly, conflicts };

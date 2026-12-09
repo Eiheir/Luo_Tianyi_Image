@@ -428,8 +428,33 @@ const state = {
   keyword: '',
   minSize: 0,
   minWidth: 0,
+  colorFilter: '',
+  colorMap: new Map(),
+  colorTried: new Set(),
+  colorAnalyzing: false,
+  colorDone: 0,
+  colorTotal: 0,
   month: '',
   sort: 'numAsc',
+  tags: (() => {
+    try {
+      const obj = JSON.parse(readStorage('lti.tags', '{}'));
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  })(),
+  alts: (() => {
+    try {
+      const obj = JSON.parse(readStorage('lti.alts', '{}'));
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  })(),
+  collections: (() => {
+    try {
+      const arr = JSON.parse(readStorage('lti.collections', '[]'));
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  })(),
+  tagFilter: '',
   grouped: readStorage('lti.grouped', '0') === '1',
   viewMode: readStorage('lti.viewMode', 'cover'),
   pageLimit: PAGE_SIZE,
@@ -1455,13 +1480,15 @@ function monthKeyOf(ms) {
 }
 
 function hasActiveFilters() {
-  return !!(state.dir || state.format !== 'all' || state.keyword || state.minSize || state.minWidth || state.month);
+  return !!(state.dir || state.format !== 'all' || state.keyword || state.minSize ||
+    state.minWidth || state.month || state.tagFilter || state.colorFilter);
 }
 
 function updateFilterControls() {
   $('fmtFilter').value = state.format;
   $('sizeFilter').value = String(state.minSize);
   $('widthFilter').value = String(state.minWidth);
+  if ($('colorFilter')) $('colorFilter').value = state.colorFilter;
   $('sortSel').value = state.sort;
   if ($('searchBox').value !== state.keyword) $('searchBox').value = state.keyword;
   $('btnClearFilters').hidden = !hasActiveFilters();
@@ -1477,6 +1504,8 @@ function clearFilters() {
   state.minSize = 0;
   state.minWidth = 0;
   state.month = '';
+  state.tagFilter = '';
+  state.colorFilter = '';
   state.pageLimit = PAGE_SIZE;
   renderTree();
   renderCatChips();
@@ -1486,20 +1515,125 @@ function clearFilters() {
   syncUrlState('replace');
 }
 
+/* ---------------- 主色调筛选 ---------------- */
+// 颜色由服务端从缩略图算平均值（按 rel+mtime 缓存），前端只负责按 HSL 色相分桶。
+function colorKeyOf(row) {
+  return `${row.rel}@${Math.round(row.mtime || 0)}`;
+}
+
+function colorBucketOf(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+  if (!m) return '';
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  const s = d === 0 ? 0 : (l > 0.5 ? d / (2 - max - min) : d / (max + min));
+  if (s < 0.12 || l < 0.08 || l > 0.94) return 'mono';
+  let h;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+  if (h < 15 || h >= 345) return 'red';
+  if (h < 45) return 'orange';
+  if (h < 70) return 'yellow';
+  if (h < 160) return 'green';
+  if (h < 195) return 'cyan';
+  if (h < 255) return 'blue';
+  if (h < 290) return 'purple';
+  if (h < 345) return 'pink';
+  return 'mono';
+}
+
+/** 分批向服务端请求主色；完成后重新应用筛选。失败项标记为已尝试，避免反复请求。 */
+async function ensureColors(rows) {
+  if (state.colorAnalyzing) return;
+  const pending = rows.filter((r) => {
+    const key = colorKeyOf(r);
+    return !state.colorMap.has(key) && !state.colorTried.has(key);
+  });
+  if (!pending.length) return;
+
+  state.colorAnalyzing = true;
+  state.colorDone = 0;
+  state.colorTotal = pending.length;
+  const CHUNK = 200;
+  try {
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      let res;
+      try {
+        res = await api('/api/colors', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rels: chunk.map((r) => r.rel) }),
+          timeoutMs: 120000
+        });
+      } catch (e) {
+        for (const r of chunk) state.colorTried.add(colorKeyOf(r));
+        throw e;
+      }
+      const colors = res.colors || {};
+      for (const r of chunk) {
+        const key = colorKeyOf(r);
+        if (colors[r.rel]) state.colorMap.set(key, colors[r.rel]);
+        else state.colorTried.add(key);
+      }
+      state.colorDone += chunk.length;
+      const lc = $('libCount');
+      if (lc && state.colorAnalyzing) lc.textContent = `颜色分析中 ${state.colorDone}/${state.colorTotal}…`;
+    }
+  } catch (e) {
+    toast(`颜色分析失败：${e.message}`, 'err');
+  } finally {
+    state.colorAnalyzing = false;
+    applyFilters();
+  }
+}
+
 /** 本地过滤 + 排序 */
 function applyFilters() {
   const d = state.dir;
   const kw = state.keyword.toLowerCase();
-  const rows = state.libAll.filter((r) => {
+  let rows = state.libAll.filter((r) => {
     if (d === '__other__') { if (r.category !== '其他') return false; }
     else if (d && !(r.rel === d || r.rel.startsWith(d + '/'))) return false;
     if (state.format !== 'all' && r.format !== state.format) return false;
-    if (kw && !r.rel.toLowerCase().includes(kw) && !r.name.toLowerCase().includes(kw)) return false;
+    const rowTags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : [];
+    if (state.tagFilter && !rowTags.includes(state.tagFilter)) return false;
+    if (kw.startsWith('tag:')) {
+      const tag = kw.slice(4).trim();
+      if (!tag || !rowTags.some((t) => String(t).toLowerCase().includes(tag))) return false;
+    } else if (kw) {
+      const alt = String(state.alts[r.rel] || '').toLowerCase();
+      if (!r.rel.toLowerCase().includes(kw) && !r.name.toLowerCase().includes(kw) && !alt.includes(kw)) {
+        return false;
+      }
+    }
     if (state.minSize && !(r.size >= state.minSize)) return false;
     if (state.minWidth && !((r.w || 0) >= state.minWidth)) return false;
     if (state.month && monthKeyOf(r.mtime) !== state.month) return false;
     return true;
   });
+
+  if (state.colorFilter) {
+    const pending = rows.filter((r) => {
+      const key = colorKeyOf(r);
+      return !state.colorMap.has(key) && !state.colorTried.has(key);
+    });
+    if (pending.length && !state.colorAnalyzing) ensureColors(pending);
+    // 分析期间先展示完整结果并显示进度，算完再收窄，避免页面空白/闪烁
+    if (!state.colorAnalyzing) {
+      rows = rows.filter((r) => {
+        const c = state.colorMap.get(colorKeyOf(r));
+        return c && colorBucketOf(c) === state.colorFilter;
+      });
+    }
+  }
 
   const CAT_ORDER = { heng: 0, shu: 1, avatar: 2, emoticon: 3, temporary: 4, '其他': 5 };
   const numOf = (name) => { const m = String(name).match(/\d+/); return m ? Number(m[0]) : NaN; };
@@ -1551,6 +1685,8 @@ function cellHtml(row) {
   const dir = dirOf(row.rel);
   const pathLabel = cellSubLabel(dir);
   const dim = row.w && row.h ? `${row.w}×${row.h}` : '';
+  const mainColor = state.colorMap.get(colorKeyOf(row)) || '';
+  const altText = state.alts[row.rel] || row.name;
   const label = `${row.name}，${CAT_NAMES[row.category] || row.category}，${sel ? '已选择' : '未选择'}。回车预览，空格选择`;
   return `<div class="cell${sel ? ' selected' : ''}" data-rel="${escapeHtml(row.rel)}" data-name="${escapeHtml(row.name)}"
       role="option" aria-selected="${sel ? 'true' : 'false'}" tabindex="0" draggable="true" aria-label="${escapeHtml(label)}">
@@ -1558,12 +1694,12 @@ function cellHtml(row) {
       aria-label="${sel ? '取消选择' : '选择'} ${escapeHtml(row.name)}">${icon('check')}</button>
     <button class="cell-open" type="button" data-preview="1" tabindex="-1" aria-hidden="true" title="预览大图">${icon('expand')}</button>
     <button class="cell-more" type="button" data-more="1" tabindex="-1" aria-hidden="true" title="更多操作">${icon('more')}</button>
-    <img class="cell-img" loading="lazy" alt="${escapeHtml(row.name)}"
+    <img class="cell-img" loading="lazy" alt="${escapeHtml(altText)}"
       src="/api/thumb?p=${encodeURIComponent(row.rel)}&w=360&v=${Math.round(row.mtime || 0)}" />
     <div class="cell-info">
       <div class="cell-name" title="${escapeHtml(row.rel)}">${escapeHtml(row.name)}</div>
       <div class="cell-path" title="${escapeHtml(dir)}">${escapeHtml(pathLabel)}</div>
-      <div class="cell-meta"><span>${escapeHtml(CAT_NAMES[row.category] || row.category)}</span><span>${dim} · ${fmtSize(row.size)}</span></div>
+      <div class="cell-meta">${mainColor ? `<span class="cell-color" title="主色 ${escapeHtml(mainColor)}" style="background:${escapeHtml(mainColor)}"></span>` : ''}<span>${escapeHtml(CAT_NAMES[row.category] || row.category)}</span><span>${dim} · ${fmtSize(row.size)}</span></div>
     </div>
   </div>`;
 }
@@ -1603,7 +1739,8 @@ function renderGrid() {
   }
 
   state.gridShown = shown;
-  $('libCount').textContent = `${total} 张${total > shown ? `（已显示 ${shown}）` : ''}`;
+  const colorNote = state.colorAnalyzing ? ` · 颜色分析中 ${state.colorDone}/${state.colorTotal}` : '';
+  $('libCount').textContent = `${total} 张${total > shown ? `（已显示 ${shown}）` : ''}${colorNote}`;
   const allHint = `全选当前筛选结果，共 ${total} 张${total > shown ? `（当前显示 ${shown} 张）` : ''}`;
   $('btnSelectAllTop').title = allHint;
   $('btnSelAll').title = allHint;
@@ -1767,7 +1904,10 @@ async function moveByDrop(rels, node) {
         ? { status: 'fail', title: r.rel, note: r.error || '移动失败，批次已回滚' }
         : { status: 'ok', title: r.rel, note: `→ ${r.newRel}` }));
     } else {
-      toast(`已移动 ${movedCount} 张到「${target}」`, 'ok');
+      const undoPairs = results.filter((r) => r.ok && r.newRel)
+        .map((r) => ({ from: r.newRel, to: r.rel }));
+      toast(`已移动 ${movedCount} 张到「${target}」`, 'ok',
+        undoPairs.length ? { action: { label: '撤销移动', onClick: () => undoRenamePairs(undoPairs, '移动') }, duration: 12000 } : {});
     }
     for (const rel of rels) state.selected.delete(rel);
     updateBulkbar();
@@ -1826,6 +1966,15 @@ $('libGrid').addEventListener('keydown', (e) => {
 $('fmtFilter').addEventListener('change', () => { state.format = $('fmtFilter').value; applyFilters(); window.scrollTo(0, 0); });
 $('sizeFilter').addEventListener('change', () => { state.minSize = Number($('sizeFilter').value) || 0; applyFilters(); window.scrollTo(0, 0); });
 $('widthFilter').addEventListener('change', () => { state.minWidth = Number($('widthFilter').value) || 0; applyFilters(); window.scrollTo(0, 0); });
+if ($('colorFilter')) {
+  $('colorFilter').addEventListener('change', () => {
+    state.colorFilter = $('colorFilter').value;
+    // 重新选择颜色时允许重试上次分析失败的文件
+    if (state.colorFilter) state.colorTried.clear();
+    applyFilters();
+    window.scrollTo(0, 0);
+  });
+}
 $('sortSel').addEventListener('change', () => { state.sort = $('sortSel').value; applyFilters(); window.scrollTo(0, 0); });
 $('searchBox').addEventListener('input', debounce(() => {
   state.keyword = $('searchBox').value.trim();
@@ -1986,7 +2135,7 @@ function renderLightbox() {
   const row = lbRowOf(rel);
   const nextSrc = state.lb.actual ? rawUrlAuthed(rel) : previewUrl(rel);
   if ($('lbImg').getAttribute('src') !== nextSrc) $('lbImg').src = nextSrc;
-  $('lbImg').alt = row.name || rel;
+  $('lbImg').alt = state.alts[rel] || row.name || rel;
   $('lbTitle').textContent = row.name || rel;
   $('lbPath').textContent = rel;
   $('lbTotal').textContent = state.lb.list.length;
@@ -2332,6 +2481,33 @@ function undoTrashBatch(batchId) {
   }).catch((e) => toast(`撤销失败：${e.message}`, 'err'));
 }
 
+/** 把 organize 返回的 [旧路径, 新路径] 映射转成"从新路径还原到旧路径"的撤销对 */
+function renameUndoPairs(mapping) {
+  return (Array.isArray(mapping) ? mapping : [])
+    .map((pair) => ({ from: pair && pair[1], to: pair && pair[0] }))
+    .filter((p) => p.from && p.to && p.from !== p.to);
+}
+
+/** 撤销移动/编号规整/手动排序：按当前路径 → 旧路径批量还原 */
+async function undoRenamePairs(pairs, label = '操作') {
+  const list = (Array.isArray(pairs) ? pairs : []).filter((p) => p && p.from && p.to && p.from !== p.to);
+  if (!list.length) return toast('没有可撤销的改名记录', 'warn');
+  try {
+    const r = await api('/api/undo/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairs: list }),
+      timeoutMs: 180000
+    });
+    toast(`已撤销${label}：恢复 ${r.restored} 张`, 'ok');
+    refreshLibrary();
+    refreshGitStatus();
+    if (!$('trashPanel').hidden) loadTrash();
+  } catch (e) {
+    toast(`撤销失败：${e.message}`, 'err');
+  }
+}
+
 /** 软删除一组路径，成功后提供“撤销” */
 async function trashPaths(rels, opts = {}) {
   if (!rels.length) return null;
@@ -2475,7 +2651,10 @@ $('btnMoveConfirm').addEventListener('click', async () => {
         ? { status: 'fail', title: r.rel, note: r.error || '移动失败，批次已回滚' }
         : { status: 'ok', title: r.rel, note: `→ ${r.newRel}` }));
     } else {
-      toast(`已移动 ${movedCount} 张`, 'ok');
+      const undoPairs = results.filter((r) => r.ok && r.newRel)
+        .map((r) => ({ from: r.newRel, to: r.rel }));
+      toast(`已移动 ${movedCount} 张`, 'ok',
+        undoPairs.length ? { action: { label: '撤销移动', onClick: () => undoRenamePairs(undoPairs, '移动') }, duration: 12000 } : {});
     }
     refreshLibrary();
     refreshGitStatus();
@@ -3518,7 +3697,9 @@ $('btnOrganize').addEventListener('click', () => {
       });
       const filled = r.filled != null ? r.filled : r.renumbered;
       const kept = r.alreadyInPlace != null ? r.alreadyInPlace : Math.max(0, r.total - r.renumbered);
-      toast(`规整完成：共 ${r.total} 个文件，保持 ${kept} 个不变，填补 ${filled} 个空位（重命名 ${r.renumbered} 个）`, 'ok');
+      const undoPairs = renameUndoPairs(r.mapping);
+      toast(`规整完成：共 ${r.total} 个文件，保持 ${kept} 个不变，填补 ${filled} 个空位（重命名 ${r.renumbered} 个）`, 'ok',
+        undoPairs.length ? { action: { label: '撤销规整', onClick: () => undoRenamePairs(undoPairs, '编号规整') }, duration: 15000 } : {});
       closeModal('organizePanel');
       refreshLibrary();
       refreshGitStatus();
@@ -3655,18 +3836,22 @@ async function quickRenumber(opts = {}) {
     const renamed = results.reduce((s, r) => s + (r.renumbered || 0), 0);
     const filled = results.reduce((s, r) => s + (r.filled || 0), 0);
     const kept = results.reduce((s, r) => s + (r.alreadyInPlace || 0), 0);
-    toast(`规整完成：${results.length} 个目录，填补 ${filled} 个空位，重命名 ${renamed} 张，保持 ${kept} 张`, 'ok');
+    const undoPairs = results.flatMap((r) => renameUndoPairs(r.mapping));
+    toast(`规整完成：${results.length} 个目录，填补 ${filled} 个空位，重命名 ${renamed} 张，保持 ${kept} 张`, 'ok',
+      undoPairs.length ? { action: { label: '撤销规整', onClick: () => undoRenamePairs(undoPairs, '编号规整') }, duration: 15000 } : {});
     closeModal('organizePanel');
     await refreshLibrary();
     refreshGitStatus();
   } catch (e) {
     const failed = plans[results.length];
     const done = results.length;
+    const undoPairs = results.flatMap((r) => renameUndoPairs(r.mapping));
     let msg = e.message;
     if (failed && /目标文件名已被占用/.test(msg)) {
       msg = `${renumberDirLabel(failed.dir)}：${msg}`;
     }
-    toast(`规整中断${failed ? `（${renumberDirLabel(failed.dir)}）` : ''}：${msg}${done ? `；已完成 ${done} 个目录` : ''}`, 'err');
+    toast(`规整中断${failed ? `（${renumberDirLabel(failed.dir)}）` : ''}：${msg}${done ? `；已完成 ${done} 个目录` : ''}`, 'err',
+      undoPairs.length ? { action: { label: '撤销已完成部分', onClick: () => undoRenamePairs(undoPairs, '编号规整') }, duration: 15000 } : {});
     closeModal('organizePanel');
     await refreshLibrary();
     refreshGitStatus();
@@ -3791,7 +3976,9 @@ async function saveOrder() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dir, order: items.map((it) => it.name) })
     });
-    toast(`顺序已保存：重命名 ${r.renumbered} 张（共 ${r.total} 张）`, 'ok');
+    const undoPairs = renameUndoPairs(r.mapping);
+    toast(`顺序已保存：重命名 ${r.renumbered} 张（共 ${r.total} 张）`, 'ok',
+      undoPairs.length ? { action: { label: '撤销排序', onClick: () => undoRenamePairs(undoPairs, '手动排序') }, duration: 15000 } : {});
     closeModal('orderPanel', true);
     refreshLibrary();
     refreshGitStatus();
@@ -4244,8 +4431,10 @@ async function executeSwap() {
       body: JSON.stringify({ dir: s.dir, order })
     });
     const mapping = new Map((r.mapping || []).map(([from, to]) => [from, to]));
+    const undoPairs = renameUndoPairs(r.mapping);
     closeModal('swapPanel');
-    toast(`交换完成：${srcName} ↔ ${targetName}（重命名 ${r.renumbered} 张）`, 'ok');
+    toast(`交换完成：${srcName} ↔ ${targetName}（重命名 ${r.renumbered} 张）`, 'ok',
+      undoPairs.length ? { action: { label: '撤销交换', onClick: () => undoRenamePairs(undoPairs, '交换') }, duration: 15000 } : {});
     await refreshLibrary();
     refreshGitStatus();
     if (!$('orderPanel').hidden && state.order && state.order.dir === s.dir) {
@@ -4736,6 +4925,92 @@ function gitFlagInfo(flag) {
   return ['修改', 'mod'];
 }
 
+const GIT_CONFLICT_LABELS = {
+  UU: '双方修改',
+  AA: '双方新增',
+  DD: '双方删除',
+  AU: '我方新增',
+  UA: '对方新增',
+  DU: '我方删除',
+  UD: '对方删除'
+};
+const GIT_OP_LABELS = { merge: '合并', rebase: '变基', 'cherry-pick': '拣选', revert: '回滚' };
+
+/**
+ * 读取并渲染未解决的 Git 冲突。只读检查，不会自动解决或丢弃任何文件。
+ * @param {boolean} manual 用户主动点击时给出 toast 反馈
+ */
+async function refreshGitConflicts(manual = false) {
+  const meta = $('gitConflictMeta');
+  const box = $('gitConflicts');
+  const btn = $('btnGitConflicts');
+  if (!meta || !box) return null;
+  if (manual && btn) {
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+  }
+  try {
+    const r = await api('/api/git/conflicts');
+    if (r.ok === false) {
+      meta.textContent = `检查失败：${r.error || '未知错误'}`;
+      box.hidden = true;
+      if (manual) toast(`冲突检查失败：${r.error || '未知错误'}`, 'err');
+      return r;
+    }
+    const files = Array.isArray(r.files) ? r.files : [];
+    const ops = Array.isArray(r.inProgress) ? r.inProgress : [];
+    const opText = ops.map((o) => GIT_OP_LABELS[o] || o).join('、');
+    if (!files.length && !ops.length) {
+      meta.textContent = '未发现冲突';
+      box.hidden = true;
+      if (manual) toast('未发现 Git 冲突', 'ok');
+      return r;
+    }
+
+    meta.textContent = files.length
+      ? `${files.length} 个文件冲突${opText ? `（${opText}进行中）` : ''}`
+      : `${opText}进行中，暂无未解决冲突`;
+    const hint = files.length
+      ? '这些文件存在未解决的冲突。冲突不会影响磁盘上的图片本身；请在仓库根目录用 Git 工具解决冲突、保留需要的内容并暂存（git add），完成后回到这里点“检查 Git 冲突”确认，再重新同步。'
+      : `当前有${opText}操作尚未完成，但冲突文件已全部暂存。请在仓库根目录继续完成该操作，再重新同步。`;
+    box.hidden = false;
+    box.innerHTML = `<div class="callout warn">
+        <svg class="icon sm" aria-hidden="true"><use href="#i-warning"></use></svg>
+        <span>${escapeHtml(hint)}</span>
+      </div>` + files.map((f) => `<div class="git-conflict-row">
+        <span class="git-flag mod">${escapeHtml(GIT_CONFLICT_LABELS[f.code] || f.code || '冲突')}</span>
+        <span class="git-path">${escapeHtml(f.path || '')}</span>
+        <button class="btn small ghost" type="button" data-git-copy="${escapeHtml(f.path || '')}">复制路径</button>
+      </div>`).join('');
+    if (manual) toast(files.length ? `发现 ${files.length} 个冲突文件` : '未发现未解决冲突', files.length ? 'warn' : 'ok');
+    return r;
+  } catch (e) {
+    meta.textContent = `检查失败：${e.message}`;
+    box.hidden = true;
+    if (manual) toast(`冲突检查失败：${e.message}`, 'err');
+    return null;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '检查 Git 冲突';
+    }
+  }
+}
+
+if ($('btnGitConflicts')) {
+  $('btnGitConflicts').addEventListener('click', () => refreshGitConflicts(true));
+}
+if ($('gitConflicts')) {
+  $('gitConflicts').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-git-copy]');
+    if (!btn) return;
+    try {
+      await copyText(btn.dataset.gitCopy);
+      toast('冲突文件路径已复制', 'ok');
+    } catch (err) { toast('复制失败', 'err'); }
+  });
+}
+
 async function openGitPreview() {
   if (state.gitSyncing) return toast('正在同步，请稍候', 'warn');
   let st;
@@ -4777,6 +5052,7 @@ async function openGitPreview() {
   $('btnGitConfirm').textContent = count > 0
     ? '开始同步'
     : (ahead > 0 ? `推送 ${ahead} 个提交` : '检查并同步');
+  refreshGitConflicts(false);
   refreshGitStatus();
   openModal('gitPanel');
 }
@@ -4833,6 +5109,12 @@ async function runGitSync(auto = false, opts = {}) {
     } else {
       toast(r.message, 'err');
       showResult('Git 同步结果', rows.length ? rows : '<div class="empty">同步失败</div>');
+      // 失败后顺手检查是否为冲突，帮助用户判断下一步；无冲突时静默
+      refreshGitConflicts(false).then((c) => {
+        if (c && Array.isArray(c.files) && c.files.length) {
+          toast(`检测到 ${c.files.length} 个冲突文件，重新打开同步面板可查看`, 'warn');
+        }
+      }).catch(() => {});
     }
     refreshGitStatus();
   } catch (e) {
