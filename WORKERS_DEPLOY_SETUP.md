@@ -22,6 +22,9 @@ Worker 配置（`wrangler.toml` 等）维护在博客仓库 `cloudflare/gallery-
 - `gallery-assets` 保留 `img.xinchengp.cn` Custom Domain；`/thumbs/*`、`/large/*`
   由同 hostname 上更具体的 Workers Route 先命中分片 Worker，**对外 URL 完全不变**，
   manifest 相对路径与画廊前端拼接逻辑无需改动。
+- 同域名下另有 `img.xinchengp.cn/random/*` 由独立 Worker `blog-random-image` 接管
+  （代码在博客仓库 `cloudflare/random-image/`，**不参与本仓库 Action 部署**）：
+  读取 `manifest.json` 提供随机图链接，如 `https://img.xinchengp.cn/random/heng`。
 - 当前 1,518 张图（168 张动图不生成 large）→ 4,388 个资产，拆分后总计 4,390 个文件
   （每个分片多一份 `_headers`）。
 - 有效容量约 **20,000 张图**（瓶颈是原图/thumb），按当前净增约 12 张/天约 **4 年**；
