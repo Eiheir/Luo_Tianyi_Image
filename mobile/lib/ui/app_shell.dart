@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:photo_manager/photo_manager.dart';
 
 import '../core/settings.dart';
 import '../data/url_import.dart';
@@ -22,12 +23,27 @@ class AppShell extends ConsumerStatefulWidget {
 class _AppShellState extends ConsumerState<AppShell> {
   StreamSubscription<List<SharedIncoming>>? _shareSub;
 
+  /// 已经打开过的页签：IndexedStack 默认会一次性构建全部子页，
+  /// 这里改成首次进入才构建，启动更轻、常驻内存更少；构建过的页签继续保留，切回来状态不丢。
+  final Set<int> _visitedTabs = {0};
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _initShares();
     });
+    // 启动时清一次相册插件的缓存目录：历史选择留下的原图副本会一直堆在应用 cache 里。
+    // 此时上传队列还是空的，不会误删本次会话要用的文件。
+    unawaited(_clearPhotoCache());
+  }
+
+  Future<void> _clearPhotoCache() async {
+    try {
+      await PhotoManager.clearFileCache();
+    } catch (_) {
+      // 清理失败不影响使用
+    }
   }
 
   @override
@@ -114,15 +130,20 @@ class _AppShellState extends ConsumerState<AppShell> {
     if (!current.isConfigured) return const SettingsPage(standalone: true);
 
     final index = ref.watch(tabIndexProvider);
+    // 记录本次访问的页签，让 IndexedStack 只构建真正打开过的页面
+    _visitedTabs.add(index);
     final task = ref.watch(uploadTaskProvider);
+    // 返回键交给各页自己的 PopScope 处理（图库取消选择、上传取消/回图库、统计/设置回图库）。
+    // 这里不再包一层 PopScope：多个 PopScope 的 onPopInvokedWithResult 会同时被调用，
+    // 设置页还有“未保存”确认时会被这里提前切回图库，破坏原有确认流程。
     return Scaffold(
       body: IndexedStack(
         index: index,
-        children: const [
-          LibraryPage(),
-          UploadPage(),
-          StatsPage(),
-          SettingsPage(),
+        children: [
+          const LibraryPage(),
+          if (_visitedTabs.contains(1)) const UploadPage() else const SizedBox.shrink(),
+          if (_visitedTabs.contains(2)) const StatsPage() else const SizedBox.shrink(),
+          if (_visitedTabs.contains(3)) const SettingsPage() else const SizedBox.shrink(),
         ],
       ),
       bottomNavigationBar: Column(

@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../core/settings.dart';
@@ -338,12 +337,6 @@ class GithubApi {
       ));
     }
     return out;
-  }
-
-  static String gitBlobSha(Uint8List bytes) {
-    final header = utf8.encode('blob ${bytes.length}\u0000');
-    final digest = sha1.convert([...header, ...bytes]);
-    return digest.toString();
   }
 
   /// 读取当前 tree 中所有 blob 的 path→sha，用于精确重复判断/路径占用检查。

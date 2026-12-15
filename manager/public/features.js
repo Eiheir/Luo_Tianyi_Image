@@ -33,8 +33,17 @@
       const rel = state.lb.list[state.lb.pos];
       if (!rel) return;
       const current = tagsOf(rel).join(', ');
-      const raw = window.prompt('标签（用逗号分隔，留空清除）', current);
-      if (raw == null) return;
+      // 用站内输入弹窗替代原生 prompt（原生不支持多行，移动端长文本输入体验差）
+      const { ok, value: raw } = await promptDialog({
+        title: '编辑标签',
+        label: '标签（用逗号分隔，留空清除）',
+        value: current,
+        multiline: true,
+        maxLength: 300,
+        placeholder: '例如：蓝色, 风景',
+        okText: '保存标签'
+      });
+      if (!ok) return;
       const tags = [...new Set(raw.split(/[,，]/).map((s) => s.trim()).filter(Boolean))].slice(0, 30);
       try {
         await saveMetaPatch(rel, { tags });
@@ -54,8 +63,15 @@
     altBtn.addEventListener('click', async () => {
       const rel = state.lb.list[state.lb.pos];
       if (!rel) return;
-      const raw = window.prompt('Alt 替代文本（描述图片内容，参与搜索；留空清除）', state.alts[rel] || '');
-      if (raw == null) return;
+      const { ok, value: raw } = await promptDialog({
+        title: '编辑 Alt 替代文本',
+        label: '描述图片内容，参与搜索；留空清除',
+        value: state.alts[rel] || '',
+        multiline: true,
+        maxLength: 300,
+        okText: '保存 Alt'
+      });
+      if (!ok) return;
       const alt = raw.replace(/\s+/g, ' ').trim().slice(0, 300);
       try {
         await saveMetaPatch(rel, { alt });
@@ -156,8 +172,14 @@
       const act = e.target.closest('[data-tag-act]');
       if (!act) return;
       if (act.dataset.tagAct === 'rename') {
-        const raw = window.prompt('重命名标签（留空则删除该标签）', tag);
-        if (raw == null) return;
+        const { ok, value: raw } = await promptDialog({
+          title: '重命名标签',
+          label: '新标签名（留空则删除该标签）',
+          value: tag,
+          maxLength: 40,
+          okText: '重命名'
+        });
+        if (!ok) return;
         const to = raw.replace(/\s+/g, ' ').trim().slice(0, 40);
         if (to === tag) return;
         try { await renameTagAction(tag, to); }
@@ -282,12 +304,20 @@
     $('batchAltMeta').textContent = `${batchAltRows.length} 张${existing ? ` · ${existing} 张已有描述` : ''}`;
   }
 
+  // 批量描述面板的未保存保护：模板一改、又没点应用就关闭时给出提醒
+  let batchAltSnapshot = '';
+  setModalGuard('batchAltPanel', () => {
+    if ($('batchAltPanel').hidden) return false;
+    return $('batchAltTemplate').value !== batchAltSnapshot;
+  }, '批量描述还没有应用，关闭后会丢失刚填的模板。');
+
   function openBatchAltModal() {
     batchAltRows = state.lib.filter((r) => state.selected.has(r.rel));
     if (!batchAltRows.length) return toast('请先选择图片', 'warn');
     let template = '{category} · {stem}';
     try { template = localStorage.getItem(BATCH_ALT_TEMPLATE_KEY) || template; } catch (e) { /* 忽略 */ }
     $('batchAltTemplate').value = template;
+    batchAltSnapshot = template; // 记录初值供脏检查比对
     $('batchAltSame').checked = false;
     $('batchAltSkipExisting').checked = true;
     batchAltMsg('');
@@ -450,9 +480,15 @@
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
         <button class="btn small primary" type="button" id="btnSaveCollection">保存当前筛选为方案</button>
       </div>`;
-    body.querySelector('#btnSaveCollection').addEventListener('click', () => {
-      const name = window.prompt('筛选方案名称', '我的筛选');
-      if (!name || !name.trim()) return;
+    body.querySelector('#btnSaveCollection').addEventListener('click', async () => {
+      const { ok, value: name } = await promptDialog({
+        title: '保存筛选方案',
+        label: '方案名称',
+        value: '我的筛选',
+        maxLength: 30,
+        okText: '保存'
+      });
+      if (!ok || !name.trim()) return;
       state.collections.push({ name: name.trim().slice(0, 30), filter: snapshot() });
       saveCollections();
       renderCollections();
@@ -472,11 +508,19 @@
       });
     });
     body.querySelectorAll('[data-del]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const i = Number(btn.dataset.del);
         const c = state.collections[i];
         if (!c) return;
-        if (!window.confirm(`删除筛选方案「${c.name}」？`)) return;
+        // 与主页面其它删除操作一样使用站内确认框（原生 confirm 在移动端样式不统一）
+        const delOk = await confirmDialog({
+          title: '删除筛选方案',
+          message: `删除筛选方案「${c.name}」？`,
+          detail: '只会删掉这条保存的筛选条件，不影响图片。',
+          okText: '删除',
+          danger: true
+        });
+        if (!delOk) return;
         state.collections.splice(i, 1);
         saveCollections();
         renderCollections();
@@ -695,6 +739,13 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && ssActive) stopSlideshow();
   });
+  // 灯箱还有别的关闭路径（点遮罩、浏览器后退等），这里用 MutationObserver 统一兜底：
+  // 只要灯箱被隐藏就停掉幻灯片定时器，否则定时器会在后台空转、下次打开灯箱还会自动翻页
+  const lbBox = $('lightbox');
+  if (lbBox) {
+    new MutationObserver(() => { if (lbBox.hidden && ssActive) stopSlideshow(); })
+      .observe(lbBox, { attributes: true, attributeFilter: ['hidden'] });
+  }
 
   /* ---------------- 链接体检 ---------------- */
   const linkCheckBtn = $('btnLinkCheck');
@@ -1089,7 +1140,11 @@
     else watchLastImported = -1;
     renderWatchStatus(s);
     if (s.running && !watchPoll) {
-      watchPoll = setInterval(refreshWatchStatus, 8000);
+      watchPoll = setInterval(() => {
+        // 页面切到后台时不发请求：定时器依然会触发，但这里直接跳过，避免无意义的轮询
+        if (document.hidden) return;
+        refreshWatchStatus();
+      }, 8000);
     } else if (!s.running && watchPoll) {
       clearInterval(watchPoll);
       watchPoll = null;
@@ -1132,6 +1187,10 @@
     } catch (e) { /* 忽略 */ }
     refreshWatchStatus();
   }
+  // 从后台切回前台时立刻刷新一次监听状态，弥补后台期间被跳过的轮询
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && watchPoll) refreshWatchStatus();
+  });
 
   /* ---------------- 图床配置档案 ---------------- */
   async function refreshProfiles() {
@@ -1179,7 +1238,14 @@
     $('btnProfileApply').addEventListener('click', async () => {
       const name = $('profileSelect') && $('profileSelect').value;
       if (!name) return toast('请先选择一个档案', 'warn');
-      if (!window.confirm(`切换到图床档案「${name}」？当前筛选和图片库会重新加载。`)) return;
+      const switchOk = await confirmDialog({
+        title: '切换图床档案',
+        message: `切换到图床档案「${name}」？`,
+        detail: '当前筛选和图片库会重新加载。',
+        okText: '切换',
+        danger: false
+      });
+      if (!switchOk) return;
       try {
         await api('/api/profiles/apply', {
           method: 'POST',
@@ -1410,6 +1476,17 @@
     }
   }
 
+  // 未保存修改保护：打开面板时记录各输入框的初值，关闭时与当前值比对。
+  // 原来标注面板没有注册脏检查，填了作者/出处后误点关闭会直接丢失。
+  let metaSnapshot = '';
+  function metaFormSnapshot() {
+    return JSON.stringify(META_KEYS.map((k) => { const el = metaInputOf(k); return el ? el.value : ''; }));
+  }
+  setModalGuard('metaPanel', () => {
+    if ($('metaPanel').hidden) return false;
+    return metaFormSnapshot() !== metaSnapshot;
+  }, '作者/出处标注还没有保存，关闭后会丢失刚填写的内容。');
+
   function openMetaPanel(rows, scope) {
     const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.rel);
     if (!list.length) return toast('没有可标注的图片', 'warn');
@@ -1434,6 +1511,8 @@
     renderMetaTarget();
     renderMetaProvenance();
     renderMetaQuick();
+    // 自动填值（词典匹配、智能提示）完成之后再取快照，避免把程序自动填写误判成“用户改过”
+    metaSnapshot = metaFormSnapshot();
     openModal('metaPanel');
   }
 
@@ -1636,10 +1715,10 @@
 
   async function exportMetaCsv() {
     try {
-      const headers = {};
-      const token = getToken();
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch('/api/meta/export', { headers });
+      // 导出返回的是二进制文件流，不能走 api() 的 JSON 封装；但同样需要超时保护
+      const res = await fetch('/api/meta/export', {
+        signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(2 * 60 * 1000) : undefined
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const a = document.createElement('a');

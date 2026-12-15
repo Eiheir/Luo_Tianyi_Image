@@ -6,6 +6,21 @@ import 'cdn_api.dart';
 import 'fingerprint_store.dart';
 import 'manifest.dart';
 
+/// 顶层函数：一次 compute 里连续算多张缩略图的 dHash。
+/// 旧实现是每张图单独 compute 一次，1600+ 张就要启动 1600 多个 isolate（每次几十毫秒），
+/// 批量处理把 isolate 启动次数降到 1/16。
+List<List<int>?> dhashOfBytesBatch(List<Uint8List> list) {
+  final out = <List<int>?>[];
+  for (final bytes in list) {
+    try {
+      out.add(dhashOfBytes(bytes));
+    } catch (_) {
+      out.add(null);
+    }
+  }
+  return out;
+}
+
 class DupGroup {
   const DupGroup({required this.kind, required this.images});
   final String kind; // exact / similar
@@ -76,6 +91,88 @@ class DedupService {
     }
   }
 
+  /// 批量计算候选图片的 dHash。
+  /// 与逐张调用 `_dhashOf` 的区别：
+  /// 1) 4 路并发下载缩略图；
+  /// 2) 攒够 16 张合并成一次 compute，避免每张图都启动一个 isolate；
+  /// 3) 命中指纹缓存的直接复用，不重复下载解码。
+  Future<({List<List<int>?> hashes, bool cancelled})> _hashesFor(
+    List<RemoteImage> candidates, {
+    String label = '计算指纹',
+    void Function(DedupProgress)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final hashes = List<List<int>?>.filled(candidates.length, null);
+    var done = 0;
+    var cursor = 0;
+    var cancelled = false;
+    const workers = 4;
+    const batchSize = 16;
+
+    Future<void> worker() async {
+      while (true) {
+        if (isCancelled?.call() ?? false) {
+          cancelled = true;
+          return;
+        }
+        // 先抢一批索引，等这批都下载好再一次性交给 compute
+        final batchIdx = <int>[];
+        while (batchIdx.length < batchSize) {
+          if (isCancelled?.call() ?? false) {
+            cancelled = true;
+            return;
+          }
+          final idx = cursor++;
+          if (idx >= candidates.length) break;
+          batchIdx.add(idx);
+        }
+        if (batchIdx.isEmpty) return;
+
+        final toHashIdx = <int>[];
+        final toHashBytes = <Uint8List>[];
+        for (final idx in batchIdx) {
+          final image = candidates[idx];
+          final key = image.hash.trim();
+          if (key.isNotEmpty && key != 'pending-cdn') {
+            final cached = await fingerprints.get(key);
+            if (cached != null) {
+              hashes[idx] = cached.dhash;
+              done++;
+              continue;
+            }
+          }
+          try {
+            final bytes = await cdn.fetchBytes(image.thumbUrl(settings.cdnBase));
+            toHashIdx.add(idx);
+            toHashBytes.add(bytes);
+          } catch (_) {
+            // 下载失败：保持 null，跳过这张
+            done++;
+          }
+        }
+        if (toHashBytes.isNotEmpty) {
+          final computed = await compute(dhashOfBytesBatch, toHashBytes);
+          for (var i = 0; i < toHashIdx.length; i++) {
+            final idx = toHashIdx[i];
+            final hash = computed[i];
+            hashes[idx] = hash;
+            if (hash != null) {
+              final key = candidates[idx].hash.trim();
+              if (key.isNotEmpty && key != 'pending-cdn') {
+                await fingerprints.setMemory(key, hash, candidates[idx].rel);
+              }
+            }
+            done++;
+          }
+        }
+        onProgress?.call(DedupProgress(done, candidates.length, label));
+      }
+    }
+
+    await Future.wait(List.generate(workers, (_) => worker()));
+    return (hashes: hashes, cancelled: cancelled);
+  }
+
   Future<List<DupGroup>> similarGroups(
     List<RemoteImage> images, {
     int threshold = 7,
@@ -83,28 +180,11 @@ class DedupService {
     bool Function()? isCancelled,
   }) async {
     final candidates = images.where((i) => i.thumb.isNotEmpty || i.large.isNotEmpty).toList();
-    final hashes = List<List<int>?>.filled(candidates.length, null);
-    var done = 0;
-    var cursor = 0;
-    var cancelled = false;
-    const workers = 4;
-    Future<void> worker() async {
-      while (true) {
-        if (isCancelled?.call() ?? false) {
-          cancelled = true;
-          return;
-        }
-        final idx = cursor++;
-        if (idx >= candidates.length) return;
-        hashes[idx] = await _dhashOf(candidates[idx]);
-        done++;
-        onProgress?.call(DedupProgress(done, candidates.length, '计算指纹'));
-      }
-    }
-
-    await Future.wait(List.generate(workers, (_) => worker()));
+    final scan = await _hashesFor(candidates,
+        onProgress: onProgress, isCancelled: isCancelled);
+    final hashes = scan.hashes;
     await fingerprints.flush();
-    if (cancelled || (isCancelled?.call() ?? false)) return const [];
+    if (scan.cancelled || (isCancelled?.call() ?? false)) return const [];
 
     final parent = List<int>.generate(candidates.length, (i) => i);
     int find(int x) {
@@ -175,41 +255,27 @@ class DedupService {
       return true;
     }).toList();
 
-    final out = <SimilarMatch>[];
-    var done = 0;
-    var cursor = 0;
-    var cancelled = false;
-    const workers = 4;
+    // 批量取指纹（含缓存命中判断），再在主线程只做距离比较
+    final scan = await _hashesFor(candidates,
+        label: '比对相似图片', onProgress: onProgress, isCancelled: isCancelled);
+    await fingerprints.flush();
+    if (scan.cancelled || (isCancelled?.call() ?? false)) return const [];
 
-    Future<void> worker() async {
-      while (true) {
-        if (isCancelled?.call() ?? false) {
-          cancelled = true;
-          return;
-        }
-        final idx = cursor++;
-        if (idx >= candidates.length) return;
-        final image = candidates[idx];
-        final hash = await _dhashOf(image);
-        if (hash != null) {
-          final distance = dhashDistance(targetHash, hash);
-          final exact = target.hasContentHash && image.hasContentHash && image.hash == target.hash;
-          if (exact || distance <= threshold) {
-            out.add(SimilarMatch(
-              image: image,
-              distance: exact ? 0 : distance,
-              exact: exact,
-            ));
-          }
-        }
-        done++;
-        onProgress?.call(DedupProgress(done, candidates.length, '比对相似图片'));
+    final out = <SimilarMatch>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final hash = scan.hashes[i];
+      if (hash == null) continue;
+      final image = candidates[i];
+      final distance = dhashDistance(targetHash, hash);
+      final exact = target.hasContentHash && image.hasContentHash && image.hash == target.hash;
+      if (exact || distance <= threshold) {
+        out.add(SimilarMatch(
+          image: image,
+          distance: exact ? 0 : distance,
+          exact: exact,
+        ));
       }
     }
-
-    await Future.wait(List.generate(workers, (_) => worker()));
-    await fingerprints.flush();
-    if (cancelled || (isCancelled?.call() ?? false)) return const [];
     out.sort((a, b) {
       if (a.exact != b.exact) return a.exact ? -1 : 1;
       final d = a.distance.compareTo(b.distance);

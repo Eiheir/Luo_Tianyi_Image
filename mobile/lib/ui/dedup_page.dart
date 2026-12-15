@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/format.dart';
+import '../core/image_cache_manager.dart';
 import '../core/settings.dart';
 import '../data/dedup_service.dart';
 import '../data/fingerprint_store.dart';
@@ -354,6 +355,7 @@ class _GroupCard extends StatelessWidget {
                                 else
                                   CachedNetworkImage(
                                     imageUrl: image.thumbUrl(settings!.cdnBase),
+                                    cacheManager: ltyImageCacheManager,
                                     fit: BoxFit.cover,
                                     width: double.infinity,
                                     memCacheWidth: 220,

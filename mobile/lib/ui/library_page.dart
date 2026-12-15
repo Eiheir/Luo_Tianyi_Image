@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/format.dart';
+import '../core/image_cache_manager.dart';
 import '../core/paths.dart';
 import '../core/settings.dart';
 import '../data/favorites_store.dart';
@@ -287,8 +288,12 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     'other': 5,
   };
 
+  // 排序/规整会调用上万次，正则必须是静态实例；
+  // 旧写法在比较函数里 new RegExp，每次比较都重新编译，1600+ 张时排序一次可能上百毫秒。
+  static final RegExp _digitPattern = RegExp(r'\d+');
+
   int _numOf(String name) {
-    final m = RegExp(r'\d+').firstMatch(name);
+    final m = _digitPattern.firstMatch(name);
     return m == null ? 1 << 30 : (int.tryParse(m.group(0)!) ?? 1 << 30);
   }
 
@@ -369,6 +374,70 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     return map;
   }
 
+  // ---------- 派生数据缓存 ----------
+  // build 里每次都会对 1600+ 张图做过滤/排序/统计；选择模式下每点一张卡片就会 setState 一次，
+  // 旧写法每次都要重新过滤 + 排序（比较函数里还会新建 RegExp）+ 统计，点选时明显掉帧。
+  // 这里按「输入有没有变」缓存派生结果：输入没变就直接复用上一次的 list/map。
+  List<RemoteImage>? _memoSource;
+  List<RemoteImage>? _memoFiltered;
+  LibraryFilter? _memoFilter;
+  String? _memoSort;
+  String? _memoQuery;
+  bool? _memoFavOnly;
+  Set<String>? _memoFavorites;
+  List<RemoteImage>? _memoStatsSource;
+  Map<String, int>? _memoCounts;
+  Map<String, int>? _memoThemeCounts;
+  List<String>? _memoFormats;
+
+  bool _sameFilter(LibraryFilter a, LibraryFilter b) =>
+      a.category == b.category &&
+      a.theme == b.theme &&
+      a.format == b.format &&
+      a.minSize == b.minSize &&
+      a.minWidth == b.minWidth;
+
+  /// 带缓存的筛选 + 排序结果
+  List<RemoteImage> _filteredMemo(
+    List<RemoteImage> all,
+    LibraryFilter filter,
+    Set<String> favorites,
+  ) {
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final hit = _memoFiltered != null &&
+        identical(all, _memoSource) &&
+        _memoFilter != null &&
+        _sameFilter(filter, _memoFilter!) &&
+        _memoSort == _sort &&
+        _memoQuery == query &&
+        _memoFavOnly == _favoritesOnly &&
+        identical(favorites, _memoFavorites);
+    if (hit) return _memoFiltered!;
+    final list = _filtered(all, filter, favorites);
+    _memoSource = all;
+    _memoFiltered = list;
+    _memoFilter = filter;
+    _memoSort = _sort;
+    _memoQuery = query;
+    _memoFavOnly = _favoritesOnly;
+    _memoFavorites = favorites;
+    return list;
+  }
+
+  /// 带缓存的分类计数 / 主题计数 / 格式列表（只依赖图库原始列表）
+  void _ensureStats(List<RemoteImage> all) {
+    if (identical(all, _memoStatsSource) && _memoCounts != null) return;
+    _memoStatsSource = all;
+    _memoCounts = _counts(all);
+    _memoThemeCounts = _themeCounts(all);
+    _memoFormats = all
+        .map((i) => i.format)
+        .where((f) => f.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+  }
+
   List<RemoteImage> get _selectedImages {
     final all = ref.read(libraryImagesProvider);
     return all.where((i) => _selected.contains(i.rel)).toList();
@@ -435,93 +504,17 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final byKey = <String, RemoteImage>{
       for (final i in all) i.localKey: i,
     };
-    final images = <RemoteImage>[];
-    final times = <DateTime>[];
-    for (final entry in entries) {
-      final image = byKey[entry.key] ?? byKey['rel:${entry.rel}'];
-      if (image == null) continue;
-      images.add(image);
-      times.add(entry.viewedAt);
-    }
-    if (images.isEmpty) {
+    final hasMatch = entries.any((e) =>
+        byKey.containsKey(e.key) || byKey.containsKey('rel:${e.rel}'));
+    if (!hasMatch) {
       _toast('最近浏览的图片已不在图库');
       return;
     }
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: SizedBox(
-          height: MediaQuery.of(context).size.height * 0.68,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Text('最近浏览',
-                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                    ),
-                    TextButton(
-                      onPressed: () {
-                        ref.read(recentProvider.notifier).clear();
-                        Navigator.pop(context);
-                      },
-                      child: const Text('清空'),
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: ListView.builder(
-                  itemCount: images.length,
-                  itemBuilder: (context, index) {
-                    final image = images[index];
-                    return ListTile(
-                      leading: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: CachedNetworkImage(
-                          imageUrl: image.thumbUrl(settings.cdnBase),
-                          width: 46,
-                          height: 46,
-                          fit: BoxFit.cover,
-                          errorWidget: (_, _, _) => Container(
-                            width: 46,
-                            height: 46,
-                            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                            child: const Icon(Icons.broken_image_outlined, size: 18),
-                          ),
-                        ),
-                      ),
-                      title: Text(image.name,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(
-                        '${image.rel} · ${fmtRelative(times[index])}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      onTap: () {
-                        Navigator.pop(context);
-                        Navigator.of(this.context).push(MaterialPageRoute(
-                          builder: (_) => ViewerPage(
-                            images: images,
-                            initialIndex: index,
-                          ),
-                        ));
-                      },
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+    // 用独立页面而不是底部弹窗：弹窗路由是 PopupRoute，而 Hero 只在 PageRoute 之间生效，
+    // 改成页面后最近浏览列表的缩略图也能和灯箱走同一套 Hero 过渡。
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => _RecentPage(all: all, settings: settings),
+    ));
   }
 
   void _toggleSelect(String rel) {
@@ -676,17 +669,19 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       final manifest = next.valueOrNull;
       if (manifest != null && manifest.stale) _scheduleStaleRefresh();
     });
-    final filtered = _filtered(all, filter, favorites);
-    final counts = _counts(all);
-    final formats = all
-        .map((i) => i.format)
-        .where((f) => f.isNotEmpty)
-        .toSet()
-        .toList()
-      ..sort();
+    final filtered = _filteredMemo(all, filter, favorites);
+    _ensureStats(all);
+    final counts = _memoCounts!;
+    final formats = _memoFormats!;
     final hasFilter =
         _searchCtrl.text.trim().isNotEmpty || filter.isActive || _favoritesOnly;
-    final cross = _gridColumns.clamp(2, 4);
+    // 竖屏严格按用户设置的 2/3/4 列；横屏 / 平板（宽度 ≥ 600dp）按可用宽度自动加列，
+    // 否则固定 2~4 列会把每格拉得过大，横屏时一行只能看到两三张。
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final baseCross = _gridColumns.clamp(2, 4);
+    final cross = screenWidth >= 600
+        ? (screenWidth / 120).floor().clamp(baseCross, 8).toInt()
+        : baseCross;
     final active = ref.watch(tabIndexProvider) == 0;
     final selecting = _selectionMode || _selected.isNotEmpty;
 
@@ -883,7 +878,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       onSelected: (_) => _setFilter(filter.copyWith(theme: '')),
                     ),
                   ),
-                  for (final e in (_themeCounts(all).entries.toList()
+                  for (final e in (_memoThemeCounts!.entries.toList()
                     ..sort((a, b) => b.value.compareTo(a.value))))
                     Padding(
                       padding: const EdgeInsets.only(right: 6),
@@ -1056,6 +1051,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       );
     }
     if (settings == null) return const Center(child: CircularProgressIndicator());
+    // 卡片在网格中的实际逻辑宽度：用于按物理像素解码缩略图（扣掉左右各 6dp 边距与列间距 5dp）
+    final cellWidth = (MediaQuery.sizeOf(context).width - 12 - (cross - 1) * 5) / cross;
     return RefreshIndicator(
       onRefresh: _refresh,
       child: GridView.builder(
@@ -1079,6 +1076,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             selected: selected,
             selectionMode: _selectionMode,
             compact: cross >= 4,
+            thumbWidth: cellWidth,
             onTap: () {
               if (_selectionMode || _selected.isNotEmpty) {
                 _toggleSelect(image.rel);
@@ -1108,6 +1106,7 @@ class _ImageCard extends StatelessWidget {
     required this.selected,
     required this.selectionMode,
     required this.compact,
+    required this.thumbWidth,
     required this.onTap,
     required this.onLongPress,
     required this.onCheck,
@@ -1118,6 +1117,9 @@ class _ImageCard extends StatelessWidget {
   final bool selected;
   final bool selectionMode;
   final bool compact;
+
+  /// 网格单元格的逻辑宽度，传给缩略图用于计算解码像素
+  final double thumbWidth;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
   final VoidCallback onCheck;
@@ -1154,7 +1156,31 @@ class _ImageCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    _GalleryThumb(image: image, settings: settings, width: 360),
+                    // 与灯箱共用 Hero tag：点开时缩略图平滑放大到灯箱位置
+                    Hero(
+                      tag: viewerHeroTagFor(image),
+                      // 来回飞行都用缩略图：目标端的灯箱组件较重，不适合直接在 overlay 里重建
+                      flightShuttleBuilder: (
+                        flightContext,
+                        animation,
+                        direction,
+                        fromContext,
+                        toContext,
+                      ) {
+                        return Image(
+                          image: CachedNetworkImageProvider(
+                            image.thumbUrl(settings.cdnBase),
+                            cacheManager: ltyImageCacheManager,
+                          ),
+                          fit: BoxFit.cover,
+                        );
+                      },
+                      child: _GalleryThumb(
+                        image: image,
+                        settings: settings,
+                        width: thumbWidth,
+                      ),
+                    ),
                     if (selectionMode || selected)
                       Positioned(
                         top: 6,
@@ -1269,21 +1295,17 @@ class _GalleryThumbState extends State<_GalleryThumb> {
   }
 
   @override
-  void initState() {
-    super.initState();
-    _armWatchdog();
-  }
-
-  @override
   void didUpdateWidget(covariant _GalleryThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.image.rel != widget.image.rel) {
       _timer?.cancel();
       _watchdog?.cancel();
+      _timer = null;
+      _watchdog = null;
       _retry = 0;
       _failed = false;
       _loaded = false;
-      _armWatchdog();
+      // 这里不再主动挂看门狗：新图片真正进入加载（placeholder 出现）时才需要计时
     }
   }
 
@@ -1294,16 +1316,24 @@ class _GalleryThumbState extends State<_GalleryThumb> {
     super.dispose();
   }
 
+  /// 看门狗只在「确实在等图」时启动（由 placeholder 触发）。
+  /// 旧实现是每个卡片一创建就挂一个 15 秒 Timer，一屏十几张、滑动几屏就积压几百个计时器，
+  /// 弱网下还会连锁触发 setState 重试，造成滚动掉帧。
   void _armWatchdog() {
-    _watchdog?.cancel();
-    if (_failed || _baseUrl.isEmpty) return;
-    _watchdog = Timer(const Duration(seconds: 15), () {
-      if (mounted && !_loaded) _scheduleRetry();
+    if (_watchdog != null || _failed || _loaded) return;
+    if (_baseUrl.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _loaded || _failed) return;
+      _watchdog ??= Timer(const Duration(seconds: 15), () {
+        _watchdog = null;
+        if (mounted && !_loaded) _scheduleRetry();
+      });
     });
   }
 
   void _scheduleRetry() {
     _watchdog?.cancel();
+    _watchdog = null;
     if (_timer != null || _failed) return;
     if (_retry >= 3) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1317,7 +1347,7 @@ class _GalleryThumbState extends State<_GalleryThumb> {
       if (!mounted) return;
       _loaded = false;
       setState(() => _retry++);
-      _armWatchdog();
+      // 新的 URL 会重新进入 placeholder，由 placeholder 再挂看门狗，这里不重复挂
     });
   }
 
@@ -1325,6 +1355,7 @@ class _GalleryThumbState extends State<_GalleryThumb> {
     _timer?.cancel();
     _watchdog?.cancel();
     _timer = null;
+    _watchdog = null;
     _loaded = false;
     setState(() {
       _retry = 0;
@@ -1380,27 +1411,43 @@ class _GalleryThumbState extends State<_GalleryThumb> {
     final url = _retry == 0
         ? base
         : '$base${base.contains('?') ? '&' : '?'}_retry=$_retry';
+    // 按卡片实际物理宽度解码：原来固定按 360dp×2 = 720 px 解码，
+    // 3 列手机上每格只有约 350 px 宽，等于每张缩略图多占 4 倍位图内存、解码也慢一截。
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final cacheWidth = (widget.width * dpr).round().clamp(120, 1080);
     return CachedNetworkImage(
       key: ValueKey('$base|$_retry'),
       imageUrl: url,
+      cacheManager: ltyImageCacheManager,
       fit: BoxFit.cover,
-      memCacheWidth: (widget.width * 2).clamp(200, 900).toInt(),
+      memCacheWidth: cacheWidth,
       fadeInDuration: const Duration(milliseconds: 160),
-      placeholder: (_, _) => _skeleton(),
+      placeholder: (_, _) {
+        // 真正在等图时才挂 15 秒看门狗（内部用 post-frame，不会在 build 里产生副作用）
+        _armWatchdog();
+        return _skeleton();
+      },
       imageBuilder: (context, imageProvider) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _loaded = true;
-          _watchdog?.cancel();
-          _timer?.cancel();
-          _timer = null;
-        });
+        if (!_loaded) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _loaded = true;
+            _watchdog?.cancel();
+            _watchdog = null;
+            _timer?.cancel();
+            _timer = null;
+          });
+        }
         return Image(image: imageProvider, fit: BoxFit.cover, width: double.infinity, height: double.infinity);
       },
       errorWidget: (_, _, _) {
         _loaded = false;
         _watchdog?.cancel();
+        _watchdog = null;
         if (_failed || _retry >= 3) return _failure('作品暂时无法加载');
-        _scheduleRetry();
+        // 不在 build 期间直接起计时器，推迟到帧后，避免 build 阶段反复调度
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _scheduleRetry();
+        });
         return _skeleton(retrying: true);
       },
     );
@@ -1428,6 +1475,8 @@ class _SelectionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 小屏（320dp 机型）或一次选中上千张时，「已选 N 张 + 5 个图标按钮」会挤爆一行，
+    // 所以文字用 Expanded 允许省略，按钮改为 36 的紧凑尺寸，避免 Row 溢出黄黑条。
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1437,20 +1486,148 @@ class _SelectionBar extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Text('已选 $count 张', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5)),
-          const Spacer(),
+          Expanded(
+            child: Text(
+              '已选 $count 张',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+            ),
+          ),
           if (busy)
             const Padding(
-              padding: EdgeInsets.only(right: 8),
+              padding: EdgeInsets.only(right: 4),
               child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
             ),
-          IconButton(onPressed: onSelectAll, tooltip: '全选筛选结果', icon: const Icon(Icons.done_all_rounded, size: 19)),
-          IconButton(onPressed: onCopy, tooltip: '复制链接', icon: const Icon(Icons.link_rounded, size: 19)),
-          IconButton(onPressed: onMove, tooltip: '移动分类', icon: const Icon(Icons.drive_file_move_outline, size: 19)),
-          IconButton(onPressed: onTrash, tooltip: '移入回收站', icon: const Icon(Icons.delete_outline_rounded, size: 19)),
-          IconButton(onPressed: onClear, tooltip: '取消选择', icon: const Icon(Icons.close_rounded, size: 19)),
+          _barButton(Icons.done_all_rounded, '全选筛选结果', onSelectAll),
+          _barButton(Icons.link_rounded, '复制链接', onCopy),
+          _barButton(Icons.drive_file_move_outline, '移动分类', onMove),
+          _barButton(Icons.delete_outline_rounded, '移入回收站', onTrash),
+          _barButton(Icons.close_rounded, '取消选择', onClear),
         ],
       ),
+    );
+  }
+
+  /// 紧凑图标按钮：36dp 命中区，5 个按钮合计 180dp，窄屏下也能和文字共存
+  Widget _barButton(IconData icon, String tooltip, VoidCallback? onPressed) {
+    return IconButton(
+      onPressed: onPressed,
+      tooltip: tooltip,
+      icon: Icon(icon),
+      iconSize: 19,
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+    );
+  }
+}
+
+/// 最近浏览列表页。
+/// 用独立页面（PageRoute）而不是底部弹窗：Hero 只支持 PageRoute 之间过渡，
+/// 这样从最近浏览的缩略图点进灯箱时，也能和图库网格走同一套 Hero 动画。
+class _RecentPage extends ConsumerWidget {
+  const _RecentPage({required this.all, required this.settings});
+
+  final List<RemoteImage> all;
+  final AppSettings settings;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final entries = ref.watch(recentProvider).valueOrNull ?? const <RecentEntry>[];
+    final byKey = <String, RemoteImage>{
+      for (final i in all) i.localKey: i,
+    };
+    final images = <RemoteImage>[];
+    final times = <DateTime>[];
+    final seen = <String>{};
+    for (final entry in entries) {
+      final image = byKey[entry.key] ?? byKey['rel:${entry.rel}'];
+      if (image == null) continue;
+      // 同一条目可能同时命中 hash 键和旧版 rel 键，去重后避免同一张图出现两次；
+      // 同时保证 Hero tag 在同一个列表里不重复（Hero 对重复 tag 会直接断言失败）
+      if (!seen.add(image.rel)) continue;
+      images.add(image);
+      times.add(entry.viewedAt);
+    }
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('最近浏览'),
+        actions: [
+          if (images.isNotEmpty)
+            TextButton(
+              onPressed: () {
+                ref.read(recentProvider.notifier).clear();
+                Navigator.of(context).maybePop();
+              },
+              child: const Text('清空'),
+            ),
+        ],
+      ),
+      body: images.isEmpty
+          ? const Center(
+              child: Text('最近浏览的图片已不在图库',
+                  style: TextStyle(color: Colors.grey)),
+            )
+          : ListView.builder(
+              itemCount: images.length,
+              itemBuilder: (context, index) {
+                final image = images[index];
+                return ListTile(
+                  leading: Hero(
+                    tag: viewerHeroTagFor(image),
+                    // 飞行过程用缩略图，和灯箱 / 图库网格的 Hero 保持一致
+                    flightShuttleBuilder: (
+                      flightContext,
+                      animation,
+                      direction,
+                      fromContext,
+                      toContext,
+                    ) {
+                      return Image(
+                        image: CachedNetworkImageProvider(
+                          image.thumbUrl(settings.cdnBase),
+                          cacheManager: ltyImageCacheManager,
+                        ),
+                        fit: BoxFit.cover,
+                      );
+                    },
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: CachedNetworkImage(
+                        imageUrl: image.thumbUrl(settings.cdnBase),
+                        cacheManager: ltyImageCacheManager,
+                        width: 46,
+                        height: 46,
+                        fit: BoxFit.cover,
+                        errorWidget: (_, _, _) => Container(
+                          width: 46,
+                          height: 46,
+                          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                          child: const Icon(Icons.broken_image_outlined, size: 18),
+                        ),
+                      ),
+                    ),
+                  ),
+                  title: Text(image.name,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    '${image.rel} · ${fmtRelative(times[index])}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  onTap: () {
+                    Navigator.of(context).push(MaterialPageRoute(
+                      builder: (_) => ViewerPage(
+                        images: images,
+                        initialIndex: index,
+                      ),
+                    ));
+                  },
+                );
+              },
+            ),
     );
   }
 }

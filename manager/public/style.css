@@ -27,6 +27,9 @@
   --radius: 10px;
   --shadow: 0 1px 3px rgba(16, 24, 40, .06);
   --font: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  /* 顶栏实际高度：这里是首屏兜底值，app.js 会实时测量并覆盖它；
+     侧栏与图片库工具栏的吸顶偏移都基于它，顶栏换行变高时不会错位 */
+  --topbar-h: 64px;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -151,6 +154,15 @@ img.img-fallback { object-fit: contain !important; background: var(--bg); }
 .tab:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+/* 顶栏内的按钮、标签与下拉统一 34px 高：原来各自 padding 不同，
+   在同一排里上下参差不齐（图标按钮只有 26px，设置按钮约 32px，下拉约 31px） */
+.topbar .btn,
+.topbar .tab,
+.topbar .icon-btn { min-height: 34px; }
+.topbar .icon-btn { width: 34px; }
+.topbar .link-switch select { height: 34px; }
+/* 分组竖线：把顶栏右侧的「工具 / 配置 / Git 同步」三组轻轻隔开 */
+.topbar-sep { width: 1px; height: 22px; flex: 0 0 auto; background: var(--line); margin: 0 2px; }
 .link-switch { display: inline-flex; align-items: center; gap: 6px; color: var(--text2); font-size: 12px; white-space: nowrap; }
 .link-switch-label { display: inline; font-size: 12px; }
 .link-switch select {
@@ -169,8 +181,7 @@ img.img-fallback { object-fit: contain !important; background: var(--bg); }
   .topbar { flex-wrap: wrap; gap: 8px 14px; padding: 8px 16px; }
   .brand-sub { display: none; }
   .topbar-right { margin-left: 0; width: 100%; justify-content: flex-end; }
-  /* 顶栏换行后更高，图片库工具栏的吸顶位置同步下移 */
-  .lib-main .toolbar { top: 100px; }
+  /* 顶栏换行后变高的情况由 --topbar-h 实时变量自动适配，不再写死吸顶偏移 */
 }
 
 /* ---------------- 主布局 ---------------- */
@@ -248,14 +259,17 @@ img.img-fallback { object-fit: contain !important; background: var(--bg); }
 .opt { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .opt.full { grid-column: 1 / -1; }
 .opt-label { font-size: 12px; color: var(--text2); }
-.opt select, .opt input[type="text"], .opt input[type="number"] {
+.opt select, .opt input[type="text"], .opt input[type="number"], .opt textarea {
   border: 1px solid var(--line); border-radius: 8px;
   padding: 7px 9px; font-size: 13px;
   background: var(--card); color: var(--text);
   min-width: 0; width: 100%;
   transition: border-color .12s, box-shadow .12s;
 }
+/* 多行输入（自定义 promptDialog 用）：只允许纵向拉伸，避免撑破弹窗 */
+.opt textarea { font-family: inherit; line-height: 1.5; resize: vertical; }
 .opt select:focus, .opt input[type="text"]:focus, .opt input[type="number"]:focus,
+.opt textarea:focus,
 .mini-select:focus, .link-switch select:focus {
   border-color: var(--primary); outline: none;
   box-shadow: 0 0 0 3px var(--primary-weak);
@@ -388,11 +402,12 @@ div.qitem-thumb-empty {
 }
 
 /* ---------------- 图片库视图 ---------------- */
-.lib-layout { display: flex; gap: 14px; align-items: flex-start; }
+.lib-layout { display: flex; gap: 16px; align-items: flex-start; }
 .lib-side {
   flex: 0 0 224px; width: 224px;
-  position: sticky; top: 74px;
-  max-height: calc(100vh - 90px);
+  /* 吸顶位置跟顶栏实际高度走：顶栏换行变高时侧栏紧贴其下方，不会被遮住 */
+  position: sticky; top: calc(var(--topbar-h) + 8px);
+  max-height: calc(100vh - var(--topbar-h) - 24px);
   overflow-y: auto; padding: 12px;
 }
 .lib-side-head { display: flex; align-items: center; justify-content: space-between; margin: 0 4px 8px; }
@@ -438,7 +453,7 @@ div.qitem-thumb-empty {
 .tree-children { margin-left: 14px; }
 
 .lib-main { flex: 1; min-width: 0; }
-.lib-main .toolbar { margin-bottom: 10px; position: sticky; top: 68px; z-index: 30; padding: 12px 14px; }
+.lib-main .toolbar { margin-bottom: 12px; position: sticky; top: calc(var(--topbar-h) + 8px); z-index: 30; padding: 12px 14px; }
 .toolbar { display: flex; flex-direction: column; gap: 9px; }
 .toolbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .toolbar-head { row-gap: 6px; }
@@ -506,6 +521,11 @@ div.qitem-thumb-empty {
   border-radius: var(--radius); overflow: hidden; cursor: zoom-in;
   transition: box-shadow .15s, border-color .15s, transform .15s;
   position: relative; outline: none;
+  /* 屏幕外的卡片跳过渲染：图库一次会渲染几百张卡片，这项能让首屏布局/绘制的开销只和可见区域挂钩。
+     contain-intrinsic-size 给尚未渲染的卡片一个占位高度，避免滚动条长度跳动；
+     开头的 auto 关键字让浏览器记住该卡片上次渲染出的真实高度，滚动回退时更平滑。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 .cell:hover { box-shadow: 0 3px 12px rgba(16,24,40,.10); border-color: var(--line-strong); transform: translateY(-2px); }
 .cell:focus-visible { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-weak); }
@@ -997,11 +1017,15 @@ kbd {
   font-size: 11px; line-height: 17px; white-space: nowrap;
 }
 .hist-summary { flex: 1; min-width: 0; word-break: break-word; }
+/* 已被撤销过的历史记录标记（后端按 undoOf 反查得出） */
+.hist-undone {
+  flex: 0 0 auto; font-size: 11px; line-height: 17px; padding: 0 6px;
+  border-radius: 5px; white-space: nowrap;
+  background: var(--bg); color: var(--text2); border: 1px solid var(--line);
+}
 
-/* ---------------- 设置：安全与外部接入 ---------------- */
+/* ---------------- 设置：外部接入 ---------------- */
 .settings-sec { margin: 18px 0 10px; padding-top: 14px; border-top: 1px solid var(--line); }
-.token-row { display: flex; gap: 8px; }
-.token-row input { flex: 1; min-width: 0; }
 .ext-api {
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
   padding: 10px 12px; margin: 0; font-size: 11.5px; line-height: 1.6;
@@ -1073,6 +1097,8 @@ kbd {
   .link-switch-label { display: none; }
   .topbar { gap: 8px; padding: 8px 12px; }
   .topbar .btn span { display: none; }
+  /* 窄屏每像素都紧张，分组竖线让位 */
+  .topbar-sep { display: none; }
   .link-switch select { max-width: 120px; }
   .main { padding: 12px; }
 
@@ -1085,8 +1111,7 @@ kbd {
   }
   .lb-cap { padding: 8px 12px 12px; }
 
-  /* 统计卡两列、浮动条可横滑（已有），工具栏吸顶位置调低 */
-  .lib-main .toolbar { top: 96px; }
+  /* 统计卡两列、浮动条可横滑（已有）；工具栏吸顶偏移由 --topbar-h 自动适配 */
   .queue.is-empty { min-height: 300px; }
 }
 
@@ -1104,6 +1129,9 @@ kbd {
   .bulkbar .btn.small { min-height: 36px; }
   .cell-check { width: 28px; height: 28px; opacity: 1; }
   .cell-open, .cell-more { min-width: 32px; min-height: 32px; opacity: 1; }
+  /* 顶栏图标按钮与弹窗关闭按钮原尺寸约 26px，在触屏上容易误触；
+     这里只把可点区域撑到 44px（移动端推荐值），图标本身大小不变 */
+  .icon-btn { min-width: 44px; min-height: 44px; }
 }
 
 /* ---------------- 减少动态效果 ---------------- */
@@ -1114,4 +1142,28 @@ kbd {
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ---------------- 可访问性补充 ---------------- */
+
+/* 跳转链：默认移出屏幕上沿，键盘 Tab 聚焦时滑入可见 */
+.skip-link {
+  position: fixed; left: 12px; top: -60px; z-index: 200;
+  padding: 8px 14px; border-radius: 8px;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+  font-size: 13px; text-decoration: none;
+  transition: top .15s ease;
+}
+.skip-link:focus { top: 12px; outline: 2px solid var(--primary-text); outline-offset: 2px; }
+
+/* 键盘焦点环统一改用对比度更高的 --primary-text：
+   原来的 --primary（天依蓝 #66ccff）在白底上对比度只有约 1.8:1，浅色主题下很难看清焦点在哪。
+   鼠标点击产生的 :focus 不受影响，只有键盘聚焦（:focus-visible）才显示这圈深色描边。 */
+.opt select:focus-visible, .opt input[type="text"]:focus-visible, .opt input[type="number"]:focus-visible,
+.mini-select:focus-visible, .link-switch select:focus-visible,
+.dropzone:focus-visible, .cell:focus-visible, .icon-btn:focus-visible,
+.search-wrap:focus-within {
+  outline: 2px solid var(--primary-text);
+  outline-offset: 1px;
 }

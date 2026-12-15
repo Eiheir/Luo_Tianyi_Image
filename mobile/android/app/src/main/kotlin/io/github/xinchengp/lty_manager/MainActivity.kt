@@ -51,7 +51,19 @@ class MainActivity : FlutterActivity() {
                     "setWallpaper" -> {
                         val path = call.argument<String>("path") ?: ""
                         val lockScreen = call.argument<Boolean>("lockScreen") ?: false
-                        result.success(setWallpaper(path, lockScreen))
+                        // 解码最大 4096 边的大图 + WallpaperManager.setBitmap 都很耗时，
+                        // method channel 回调默认跑在主线程，直接做会让「设为壁纸」卡住界面；
+                        // 放后台线程做，完成后回主线程回传结果（Result 只能在主线程回调）。
+                        Thread {
+                            val ok = setWallpaper(path, lockScreen)
+                            runOnUiThread {
+                                try {
+                                    result.success(ok)
+                                } catch (_: Throwable) {
+                                    // 页面已销毁时忽略
+                                }
+                            }
+                        }.start()
                     }
                     "shareImage" -> {
                         val path = call.argument<String>("path") ?: ""

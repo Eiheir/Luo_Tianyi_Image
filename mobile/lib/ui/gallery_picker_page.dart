@@ -40,6 +40,11 @@ class _GalleryPickerPageState extends State<GalleryPickerPage> {
   final _assets = <AssetEntity>[];
   final _selected = <String>{};
   final _thumbFutures = <String, Future<Uint8List?>>{};
+
+  /// 缩略图 Future 缓存上限：原来只增不减，长时间往下翻相册内存会持续上涨；
+  /// 超过上限后按插入顺序淘汰最早的一批（Dart 的 Map 保持插入顺序）。
+  static const _maxThumbCache = 240;
+  String _pickLabel = '';
   PermissionState? _permission;
   AssetPathEntity? _album;
   bool _loading = true;
@@ -155,13 +160,20 @@ class _GalleryPickerPageState extends State<GalleryPickerPage> {
   }
 
   Future<Uint8List?> _thumb(AssetEntity asset) {
-    return _thumbFutures.putIfAbsent(
-      asset.id,
-      () => asset.thumbnailDataWithSize(
-        const ThumbnailSize(300, 300),
-        quality: 82,
-      ),
+    final existing = _thumbFutures[asset.id];
+    if (existing != null) return existing;
+    final future = asset.thumbnailDataWithSize(
+      const ThumbnailSize(300, 300),
+      quality: 82,
     );
+    _thumbFutures[asset.id] = future;
+    if (_thumbFutures.length > _maxThumbCache) {
+      final overflow = _thumbFutures.length - _maxThumbCache;
+      for (final key in _thumbFutures.keys.take(overflow).toList()) {
+        _thumbFutures.remove(key);
+      }
+    }
+    return future;
   }
 
   void _toggle(AssetEntity asset) {
@@ -185,20 +197,37 @@ class _GalleryPickerPageState extends State<GalleryPickerPage> {
 
   Future<void> _confirm() async {
     if (_selected.isEmpty || _picking) return;
-    setState(() => _picking = true);
+    final targets = _assets.where((a) => _selected.contains(a.id)).toList();
+    setState(() {
+      _picking = true;
+      _pickLabel = '读取原图 0/${targets.length}';
+    });
     final picked = <GalleryPickedImage>[];
     try {
-      for (final asset in _assets.where((a) => _selected.contains(a.id))) {
-        final file = await asset.file;
-        if (file == null) continue;
-        final name = asset.title?.trim();
-        picked.add(GalleryPickedImage(
-          file: file,
-          name: (name == null || name.isEmpty)
-              ? file.path.split(Platform.pathSeparator).last
-              : name,
-          size: await file.length(),
-        ));
+      // 每批 4 张并行取原图：原来逐张 await，50 张可能等几十秒且界面上看不到任何进度
+      for (var i = 0; i < targets.length; i += 4) {
+        final end = i + 4 > targets.length ? targets.length : i + 4;
+        final chunk = targets.sublist(i, end);
+        final part = await Future.wait(chunk.map((asset) async {
+          try {
+            final file = await asset.file;
+            if (file == null) return null;
+            final name = asset.title?.trim();
+            return GalleryPickedImage(
+              file: file,
+              name: (name == null || name.isEmpty)
+                  ? file.path.split(Platform.pathSeparator).last
+                  : name,
+              size: await file.length(),
+            );
+          } catch (_) {
+            return null;
+          }
+        }));
+        picked.addAll(part.whereType<GalleryPickedImage>());
+        if (mounted) {
+          setState(() => _pickLabel = '读取原图 ${picked.length}/${targets.length}');
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -209,7 +238,10 @@ class _GalleryPickerPageState extends State<GalleryPickerPage> {
     }
     if (!mounted) return;
     if (picked.isEmpty) {
-      setState(() => _picking = false);
+      setState(() {
+        _picking = false;
+        _pickLabel = '';
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('没有读取到可用图片，请重新选择')),
       );
@@ -388,7 +420,9 @@ class _GalleryPickerPageState extends State<GalleryPickerPage> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.check_rounded),
-                      label: Text(_picking ? '读取原图…' : '添加已选图片'),
+                      label: Text(_picking
+                          ? (_pickLabel.isEmpty ? '读取原图…' : _pickLabel)
+                          : '添加已选图片'),
                     ),
                   ],
                 ),

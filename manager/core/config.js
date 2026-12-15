@@ -28,10 +28,6 @@ const DATA_ROOT = IS_PKG ? path.dirname(process.execPath) : ASSET_ROOT;
 const DEFAULTS = {
   port: 3210,
   host: '127.0.0.1',
-  // 访问令牌：为空 = 不启用鉴权（仅监听本机回环时推荐）；
-  // 配置后所有 /api/* 请求需携带 Authorization: Bearer <token> 或 ?token=<token>，
-  // 外部工具（PicGo/快捷指令）上传也走同一令牌。
-  accessToken: '',
   // 源码态：图库在 manager 上一级；exe 态：默认 exe 与图库根同级
   repoRoot: IS_PKG ? '.' : '..',
   imageRoot: 'LTYpicture',
@@ -113,7 +109,7 @@ function loadConfig() {
       // exe 首次运行：把内置配置模板释放到 exe 旁，方便用户直接修改。
       // 关键修正：模板中的 repoRoot 是源码态相对路径（'..'），exe 态必须
       // 改写为 '.'（exe 与图库根同级），否则图库会定位到错误目录。
-      // 优先使用 config.example.json（仓库不再跟踪 config.json，避免把 accessToken
+      // 优先使用 config.example.json（仓库不再跟踪 config.json，避免把本地化配置
       // 打进 exe 或提交进仓库）；旧版快照仍回退 config.json。
       try {
         const template = [path.join(ASSET_ROOT, 'config.example.json'), path.join(ASSET_ROOT, 'config.json')]

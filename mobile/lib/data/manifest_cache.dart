@@ -49,21 +49,53 @@ class ManifestCache {
     return File('${dir.path}${Platform.pathSeparator}$key.json');
   }
 
+  /// etag / 抓取时间单独存在旁边的小文件里，manifest 本体直接写原始 JSON。
+  Future<File> _metaFor(AppSettings settings) async {
+    final file = await _fileFor(settings);
+    return File('${file.path}.meta');
+  }
+
   Future<CachedManifestData?> load(AppSettings settings) async {
     try {
       final file = await _fileFor(settings);
       if (!await file.exists()) return null;
-      final wrapper = jsonDecode(await file.readAsString());
-      if (wrapper is! Map<String, dynamic>) return null;
-      final body = wrapper['body'];
-      if (body is! String || body.isEmpty) return null;
-      final decoded = jsonDecode(body);
+      final decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map<String, dynamic>) return null;
+      Map<String, dynamic>? body;
+      String etag = '';
+      DateTime fetchedAt = DateTime.now();
+      if (decoded['images'] is List) {
+        // 新格式：文件本身就是 manifest，只解一次
+        body = decoded;
+        final metaFile = await _metaFor(settings);
+        if (await metaFile.exists()) {
+          try {
+            final meta = jsonDecode(await metaFile.readAsString());
+            if (meta is Map<String, dynamic>) {
+              etag = (meta['etag'] as String? ?? '').trim();
+              fetchedAt =
+                  DateTime.tryParse(meta['fetchedAt'] as String? ?? '') ?? fetchedAt;
+            }
+          } catch (_) {
+            // meta 损坏就用默认值，不影响读图库
+          }
+        }
+      } else if (decoded['body'] is String) {
+        // 兼容旧版 wrapper 格式（body 是 JSON 字符串）
+        final wrapperBody = decoded['body'] as String;
+        if (wrapperBody.isEmpty) return null;
+        final inner = jsonDecode(wrapperBody);
+        if (inner is! Map<String, dynamic>) return null;
+        body = inner;
+        etag = (decoded['etag'] as String? ?? '').trim();
+        fetchedAt = DateTime.tryParse(decoded['fetchedAt'] as String? ?? '') ?? fetchedAt;
+      } else {
+        return null;
+      }
       return CachedManifestData(
-        manifest: RemoteManifest.fromJson(decoded, imageRoot: settings.imageRoot),
-        etag: (wrapper['etag'] as String? ?? '').trim(),
-        fetchedAt: DateTime.tryParse(wrapper['fetchedAt'] as String? ?? '') ??
-            DateTime.now(),
+        manifest: RemoteManifest.fromJson(body, imageRoot: settings.imageRoot),
+        etag: etag,
+        fetchedAt: fetchedAt,
       );
     } catch (_) {
       return null;
@@ -74,14 +106,23 @@ class ManifestCache {
     try {
       final file = await _fileFor(settings);
       final tmp = File('${file.path}.tmp');
-      final wrapper = jsonEncode({
-        'etag': (etag ?? '').trim(),
-        'fetchedAt': DateTime.now().toIso8601String(),
-        'body': body,
-      });
-      await tmp.writeAsString(wrapper, flush: true);
+      // 直接写 manifest 原始 JSON，不再套一层 wrapper：
+      // 旧写法把 400KB+ 的 body 当字符串再 jsonEncode（转义复制一份），读取时还要 jsonDecode 两次。
+      await tmp.writeAsString(body, flush: true);
       if (await file.exists()) await file.delete();
       await tmp.rename(file.path);
+      // etag / 抓取时间放独立小文件
+      final metaFile = await _metaFor(settings);
+      final metaTmp = File('${metaFile.path}.tmp');
+      await metaTmp.writeAsString(
+        jsonEncode({
+          'etag': (etag ?? '').trim(),
+          'fetchedAt': DateTime.now().toIso8601String(),
+        }),
+        flush: true,
+      );
+      if (await metaFile.exists()) await metaFile.delete();
+      await metaTmp.rename(metaFile.path);
     } catch (_) {
       // 缓存写入失败不影响本次网络读取
     }

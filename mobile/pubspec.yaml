@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.1.0+10100
+version: 1.1.1+10101
 
 environment:
   sdk: ^3.11.0
@@ -40,6 +40,8 @@ dependencies:
   shared_preferences: ^2.5.6
   path_provider: ^2.1.6
   cached_network_image: ^3.4.1
+  # 自定义图片磁盘缓存上限（CachedNetworkImage 的底层实现），避免默认 200 个对象太小
+  flutter_cache_manager: ^3.5.0
   intl: ^0.20.3
   image: ^4.13.1
   crypto: ^3.0.8

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/format.dart';
+import '../core/image_cache_manager.dart';
 import '../core/settings.dart';
 import '../data/dedup_service.dart';
 import '../data/fingerprint_store.dart';
@@ -211,6 +212,7 @@ class _TargetCard extends StatelessWidget {
               borderRadius: BorderRadius.circular(8),
               child: CachedNetworkImage(
                 imageUrl: target.thumbUrl(settings.cdnBase),
+                cacheManager: ltyImageCacheManager,
                 width: 56,
                 height: 56,
                 fit: BoxFit.cover,
@@ -287,6 +289,7 @@ class _MatchCard extends StatelessWidget {
                 children: [
                   CachedNetworkImage(
                     imageUrl: image.thumbUrl(settings.cdnBase),
+                    cacheManager: ltyImageCacheManager,
                     fit: BoxFit.cover,
                     errorWidget: (_, _, _) => Container(
                       color: Theme.of(context).colorScheme.surfaceContainerHighest,

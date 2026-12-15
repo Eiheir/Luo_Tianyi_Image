@@ -20,6 +20,14 @@ import 'gallery_picker_page.dart';
 import 'link_sheet.dart';
 import 'viewer_page.dart';
 
+/// 本地原图预览的解码宽度：按屏幕物理宽度的 1.5 倍取值（下限 1080、上限 2400）。
+/// 原因：手机原图常见 6000×8000，若按原尺寸解码单张就占约 190 MB，低端机必闪退；
+/// 限制到屏幕量级后放大看细节仍够用，InteractiveViewer 负责缩放。
+int _previewDecodeWidth(MediaQueryData media) {
+  final physical = media.size.width * media.devicePixelRatio;
+  return (physical * 1.5).clamp(1080, 2400).round();
+}
+
 class UploadPage extends ConsumerStatefulWidget {
   const UploadPage({super.key});
 
@@ -66,6 +74,29 @@ class _UploadPageState extends ConsumerState<UploadPage> {
 
   int get _totalBytes => _files.fold(0, (sum, f) => sum + f.size);
   bool get _largeBatch => _totalBytes > 80 * 1024 * 1024;
+
+  // 表情包主题统计的缓存：build 里原来每次都遍历整个图库（1600+ 张），
+  // 而上传时每张图至少触发两次 setState，等于每张图都要重算一遍。
+  // 只要图库列表对象没变（identical）就直接复用上次的结果。
+  List<RemoteImage>? _themeSource;
+  List<MapEntry<String, int>>? _themeEntries;
+
+  List<MapEntry<String, int>> _themeEntriesMemo(List<RemoteImage> images) {
+    if (identical(images, _themeSource) && _themeEntries != null) {
+      return _themeEntries!;
+    }
+    final themes = <String, int>{};
+    for (final image in images) {
+      if (image.category != 'emoticon') continue;
+      final theme = image.theme.isEmpty ? '默认' : image.theme;
+      themes[theme] = (themes[theme] ?? 0) + 1;
+    }
+    final entries = themes.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    _themeSource = images;
+    _themeEntries = entries;
+    return entries;
+  }
 
   @override
   void initState() {
@@ -575,6 +606,10 @@ class _UploadPageState extends ConsumerState<UploadPage> {
       initialPage: index.clamp(0, files.length - 1),
     );
     var current = index.clamp(0, files.length - 1);
+    // 弹窗内预览的是手机相册里的原图（常见 6000×8000 / 几十 MB），
+    // 直接用 Image.file 会按原尺寸解码（6000×8000×4 ≈ 190 MB）导致低端机闪退，
+    // 因此这里统一按屏幕物理宽度限制解码尺寸；缩放仍由 InteractiveViewer 负责。
+    final decodeWidth = _previewDecodeWidth(MediaQuery.of(context));
     showDialog<void>(
       context: context,
       builder: (context) => Dialog(
@@ -593,7 +628,12 @@ class _UploadPageState extends ConsumerState<UploadPage> {
                     minScale: 1,
                     maxScale: 5,
                     child: Center(
-                      child: Image.file(files[i].file, fit: BoxFit.contain),
+                      child: Image.file(
+                        files[i].file,
+                        fit: BoxFit.contain,
+                        cacheWidth: decodeWidth,
+                        filterQuality: FilterQuality.medium,
+                      ),
                     ),
                   ),
                 ),
@@ -647,6 +687,8 @@ class _UploadPageState extends ConsumerState<UploadPage> {
       return;
     }
     if (result.sourcePath.isNotEmpty && File(result.sourcePath).existsSync()) {
+      // 与队列预览一致：本地原图按屏幕物理宽度限制解码，避免整张原图进内存
+      final decodeWidth = _previewDecodeWidth(MediaQuery.of(context));
       showDialog<void>(
         context: context,
         builder: (context) => Dialog(
@@ -655,7 +697,12 @@ class _UploadPageState extends ConsumerState<UploadPage> {
             children: [
               Flexible(
                 child: InteractiveViewer(
-                  child: Image.file(File(result.sourcePath), fit: BoxFit.contain),
+                  child: Image.file(
+                    File(result.sourcePath),
+                    fit: BoxFit.contain,
+                    cacheWidth: decodeWidth,
+                    filterQuality: FilterQuality.medium,
+                  ),
                 ),
               ),
               Padding(
@@ -702,14 +749,7 @@ class _UploadPageState extends ConsumerState<UploadPage> {
         if (mounted) _consumeIncoming();
       });
     });
-    final themes = <String, int>{};
-    for (final image in ref.watch(libraryImagesProvider)) {
-      if (image.category != 'emoticon') continue;
-      final theme = image.theme.isEmpty ? '默认' : image.theme;
-      themes[theme] = (themes[theme] ?? 0) + 1;
-    }
-    final themeEntries = themes.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+    final themeEntries = _themeEntriesMemo(ref.watch(libraryImagesProvider));
     final okCount = _results.where((r) => r.status == UploadStatus.ok).length;
     final skippedCount = _results.where((r) => r.status == UploadStatus.skipped).length;
     final failedCount = _results.where((r) => r.status == UploadStatus.failed).length;

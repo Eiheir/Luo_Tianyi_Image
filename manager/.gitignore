@@ -7,5 +7,5 @@ dist/
 .test-tmp/
 *.log
 
-# 本地配置（可能含 accessToken 等敏感信息）：模板见 config.example.json
+# 本地配置（可能含本机路径等个性化信息）：模板见 config.example.json
 config.json

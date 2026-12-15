@@ -60,13 +60,30 @@ async function list(cfg, limit = 200, offset = 0) {
     return { entries: [], total: 0 }; // 还没有任何历史
   }
   const lines = raw.split('\n').filter((l) => l.trim());
-  const total = lines.length;
-  const entries = [];
-  // 从尾部向前取，避免全量解析无关旧行
-  for (let i = lines.length - 1; i >= 0 && entries.length < offset + limit; i--) {
-    try { entries.push(JSON.parse(lines[i])); } catch (e) { /* 跳过损坏行 */ }
+  // 全量解析一次：既用于倒序分页，也用于反查「哪些记录已经被撤销」。
+  // 历史文件上限 2MB（超过会轮转），而且只有打开历史面板时才查询，这点开销可以接受。
+  const all = [];
+  for (const line of lines) {
+    try {
+      const e = JSON.parse(line);
+      if (e && typeof e === 'object') all.push(e);
+    } catch (e) { /* 跳过损坏行 */ }
   }
-  return { entries: entries.slice(offset, offset + limit), total };
+  // 撤销记录（type=undo / type=restore）在 detail 里用 undoOf 指向被撤销那条记录的 ts；
+  // 这里把它收集成集合，返回分页时顺手给原记录打上 undone 标记，前端据此隐藏撤销按钮。
+  const undone = new Set();
+  for (const e of all) {
+    const of = (e.detail && e.detail.undoOf) || e.undoOf;
+    if (of) undone.add(Number(of));
+  }
+  const total = all.length;
+  // 新 → 旧，再按 offset/limit 取一页
+  const entries = all
+    .slice()
+    .reverse()
+    .slice(offset, offset + limit)
+    .map((e) => (undone.has(Number(e.ts)) ? { ...e, undone: true } : e));
+  return { entries, total };
 }
 
 module.exports = { record, list, MAX_READ };

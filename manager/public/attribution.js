@@ -9,7 +9,6 @@
 (function () {
   'use strict';
 
-  const TOKEN_KEY = 'lti.token';
   const VIEW_KEY = 'lti.attribution.view';
   const SORT_KEY = 'lti.attribution.sort';
   const META_FIELDS = ['author', 'authorUrl', 'source', 'sourceUrl', 'platform', 'license', 'title', 'description', 'note', 'originalName', 'updatedAt', 'lastPath', 'tagged', 'status'];
@@ -59,25 +58,35 @@
       .replace(/'/g, '&#39;');
   }
 
-  function getToken() {
-    try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  /**
+   * 外链地址白名单校验：只放行 http/https。
+   * 作者主页、来源链接都来自本地手工填写或外部抓取，若夹带 javascript: 协议，
+   * 直接写进 href 会在点击时执行脚本；校验失败返回空串，由调用方降级为纯文本。
+   */
+  function safeHttpUrl(u) {
+    const s = String(u || '').trim();
+    if (!s) return '';
+    try {
+      const parsed = new URL(s, location.href);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? s : '';
+    } catch (e) { return ''; }
   }
 
-  function tokenQuery() {
-    const t = getToken();
-    return t ? `&token=${encodeURIComponent(t)}` : '';
-  }
+  /** 请求超时：与服务端交互卡住时不让界面无限等待（与主页面 api() 的 5 分钟上限对齐） */
+  const ATTR_API_TIMEOUT_MS = 5 * 60 * 1000;
 
+  // 说明：本工具只在本机自用，已移除访问令牌鉴权，请求不带任何凭据
   async function api(url, options = {}) {
-    const opts = { ...options, headers: new Headers(options.headers || {}) };
-    const t = getToken();
-    if (t) opts.headers.set('Authorization', `Bearer ${t}`);
-    let res = await fetch(url, opts);
-    if (res.status === 401) {
-      const input = window.prompt('需要访问令牌（manager/config.json 的 accessToken）：', getToken());
-      if (!input) throw new Error('需要访问令牌才能继续');
-      try { localStorage.setItem(TOKEN_KEY, input.trim()); } catch (e) { /* 忽略 */ }
-      return api(url, options);
+    const opts = { ...options };
+    if (!opts.signal && typeof AbortSignal.timeout === 'function') {
+      opts.signal = AbortSignal.timeout(ATTR_API_TIMEOUT_MS);
+    }
+    let res;
+    try {
+      res = await fetch(url, opts);
+    } catch (e) {
+      if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+      throw e;
     }
     let body = null;
     try { body = await res.json(); } catch (e) { /* 非 JSON */ }
@@ -97,6 +106,89 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
   }
 
+  /**
+   * 轻量确认 / 输入弹窗（替代原生 confirm / prompt）。
+   * 标注页是独立页面，没有主页面的 confirmDialog，这里用原生 <dialog> 写一份最小实现：
+   * 自带遮罩、焦点管理和 Esc 关闭，行为与主页面保持一致。
+   * @param {object} opts title / message / input({type,label,placeholder,value,maxLength}) / okText / danger
+   * @returns {Promise<{ok: boolean, value: string}>} 取消时 ok=false
+   */
+  function dialogAsk(opts = {}) {
+    const { title = '', message = '', input = null, okText = '确定', danger = false } = opts;
+    return new Promise((resolve) => {
+      const dlg = document.createElement('dialog');
+      dlg.className = 'ask-dialog';
+      const head = document.createElement('div');
+      head.className = 'ask-head';
+      head.textContent = title;
+      dlg.appendChild(head);
+
+      const body = document.createElement('div');
+      body.className = 'ask-body';
+      if (message) {
+        const p = document.createElement('p');
+        p.textContent = message; // 多行文本用 white-space: pre-wrap 显示换行，不用 innerHTML
+        body.appendChild(p);
+      }
+      let field = null;
+      if (input) {
+        const wrap = document.createElement('label');
+        wrap.className = 'ask-field';
+        if (input.label) {
+          const lab = document.createElement('span');
+          lab.textContent = input.label;
+          wrap.appendChild(lab);
+        }
+        field = document.createElement('input');
+        field.type = input.type || 'text';
+        field.value = input.value || '';
+        field.placeholder = input.placeholder || '';
+        field.maxLength = input.maxLength || 300;
+        field.autocomplete = 'off';
+        wrap.appendChild(field);
+        body.appendChild(wrap);
+      }
+      dlg.appendChild(body);
+
+      const foot = document.createElement('div');
+      foot.className = 'ask-foot';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'btn ghost';
+      cancel.textContent = '取消';
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = `btn ${danger ? 'danger' : 'primary'}`;
+      okBtn.textContent = okText;
+      foot.appendChild(cancel);
+      foot.appendChild(okBtn);
+      dlg.appendChild(foot);
+      document.body.appendChild(dlg);
+
+      let done = false;
+      const close = (ok) => {
+        if (done) return;
+        done = true;
+        const value = ok && field ? field.value : '';
+        if (dlg.open) dlg.close();
+        dlg.remove();
+        resolve({ ok, value });
+      };
+      cancel.addEventListener('click', () => close(false));
+      okBtn.addEventListener('click', () => close(true));
+      // Esc：原生 dialog 会触发 cancel 事件并自行关闭，这里接管成统一出口，保证 Promise 一定落地
+      dlg.addEventListener('cancel', (e) => { e.preventDefault(); close(false); });
+      if (field) {
+        field.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); close(true); }
+        });
+      }
+      dlg.showModal();
+      if (field) setTimeout(() => { field.focus(); field.select(); }, 0);
+      else okBtn.focus();
+    });
+  }
+
   function fmtSize(bytes) {
     const n = Number(bytes) || 0;
     if (n < 1024) return `${n} B`;
@@ -105,11 +197,11 @@
   }
 
   function thumbUrl(rel, width = 160) {
-    return `/api/thumb?p=${encodeURIComponent(rel)}&w=${width}${tokenQuery()}`;
+    return `/api/thumb?p=${encodeURIComponent(rel)}&w=${width}`;
   }
 
   function rawUrl(rel) {
-    return `/api/raw?p=${encodeURIComponent(rel)}${tokenQuery()}`;
+    return `/api/raw?p=${encodeURIComponent(rel)}`;
   }
 
   function cleanText(v) {
@@ -903,7 +995,12 @@
     const patch = currentIdentityPatch();
     if (!Object.keys(patch).length) return toast('请先填写作者 / 主页 / 平台', true);
     const label = kind === 'source' ? '同来源' : '本目录';
-    if (!window.confirm(`把以下信息套用到${label}的 ${targets.length} 张图片？\n\n${identityDetail(patch)}\n\n只填充空白字段，不覆盖已有值。`)) return;
+    const confirmApply = await dialogAsk({
+      title: `套用到${label}的图片`,
+      message: `把以下信息套用到${label}的 ${targets.length} 张图片？\n\n${identityDetail(patch)}\n\n只填充空白字段，不覆盖已有值。`,
+      okText: '套用'
+    });
+    if (!confirmApply.ok) return;
 
     const btn = document.querySelector(`#drawerQuick button[data-quick="${kind}"]`);
     if (btn) btn.disabled = true;
@@ -934,7 +1031,12 @@
     if (url) patch.authorUrl = url;
     if (platform) patch.platform = platform;
     if (!Object.keys(patch).length) return toast('请先填写作者主页或平台', true);
-    if (!window.confirm(`把「${author}」名下 ${targets.length} 张图片的以下字段统一改成：\n\n${identityDetail(patch)}\n\n这会覆盖这些图片已有的值。`)) return;
+    const confirmOverwrite = await dialogAsk({
+      title: `同步「${author}」的资料`,
+      message: `把「${author}」名下 ${targets.length} 张图片的以下字段统一改成：\n\n${identityDetail(patch)}\n\n这会覆盖这些图片已有的值。`,
+      okText: '覆盖'
+    });
+    if (!confirmOverwrite.ok) return;
 
     const btn = document.querySelector('#drawerQuick button[data-quick="sync"]');
     if (btn) btn.disabled = true;
@@ -1102,17 +1204,27 @@
     if (row.authorUrl) {
       const urls = splitAuthorUrls(row.authorUrl);
       if (urls.length) {
-        for (const url of urls) bits.push(`<a class="lb-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(authorLinkLabel(url))}主页 ↗</a>`);
+        // 逐条做协议校验：非 http/https 地址降级成纯文本，不生成可点击链接
+        for (const url of urls) {
+          const safe = safeHttpUrl(url);
+          bits.push(safe
+            ? `<a class="lb-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener">${escapeHtml(authorLinkLabel(url))}主页 ↗</a>`
+            : `<span class="lb-plain">${escapeHtml(url)}</span>`);
+        }
       } else {
         bits.push(`<span class="lb-plain">${escapeHtml(row.authorUrl)}</span>`);
       }
     }
     if (row.source) {
-      bits.push(row.sourceUrl
-        ? `<a class="lb-link" href="${escapeHtml(row.sourceUrl)}" target="_blank" rel="noopener">${escapeHtml(row.source)}</a>`
+      const safeSource = safeHttpUrl(row.sourceUrl);
+      bits.push(safeSource
+        ? `<a class="lb-link" href="${escapeHtml(safeSource)}" target="_blank" rel="noopener">${escapeHtml(row.source)}</a>`
         : `<span class="lb-plain">${escapeHtml(row.source)}</span>`);
     } else if (row.sourceUrl) {
-      bits.push(`<a class="lb-link" href="${escapeHtml(row.sourceUrl)}" target="_blank" rel="noopener">来源链接 ↗</a>`);
+      const safeSource = safeHttpUrl(row.sourceUrl);
+      bits.push(safeSource
+        ? `<a class="lb-link" href="${escapeHtml(safeSource)}" target="_blank" rel="noopener">来源链接 ↗</a>`
+        : `<span class="lb-plain">${escapeHtml(row.sourceUrl)}</span>`);
     }
     if (row.w && row.h) bits.push(`<span class="lb-plain">${row.w}×${row.h}</span>`);
     bits.push(`<span class="lb-plain">${fmtSize(row.size)}</span>`);
@@ -1181,7 +1293,8 @@
   });
   $('btnReload').addEventListener('click', load);
   $('btnExport').addEventListener('click', (e) => {
-    e.currentTarget.href = `/api/meta/export${getToken() ? `?token=${encodeURIComponent(getToken())}` : ''}`;
+    // 导出同样是同源下载链接：鉴权 Cookie 会自动带上，不必再拼 ?token=
+    e.currentTarget.href = '/api/meta/export';
   });
   $('csvFile').addEventListener('change', (e) => importCsv(e.target.files && e.target.files[0]));
 

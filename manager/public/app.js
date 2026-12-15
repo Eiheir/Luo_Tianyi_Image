@@ -19,91 +19,24 @@
 
 const $ = (id) => document.getElementById(id);
 
-/** 访问令牌（localStorage 持久化；服务端启用 accessToken 时所有请求自动携带） */
-const TOKEN_KEY = 'lti.token';
-function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
-function saveToken(t) { try { localStorage.setItem(TOKEN_KEY, t); } catch (e) { /* 隐私模式 */ } }
-
-/**
- * 弹出令牌输入框。用户输入并保存 → resolve(token)；关闭弹窗 → reject。
- * 弹窗无关闭按钮（必须给出令牌才能继续操作），Esc 关闭等同于放弃。
- *
- * 并发复用：刷新图片库时 /api/images 与 /api/stats 并行发出，启用令牌后两个请求
- * 会同时 401。旧实现每次调用都新建 Promise，但弹窗只会打开一次、保存按钮的
- * onclick 被后一次覆盖，第一个 Promise 永远不 resolve → Promise.all 卡死。
- * 这里让所有并发调用共享同一个在途 Promise。
- */
-let tokenPromise = null;
-function askToken() {
-  if (tokenPromise) return tokenPromise;
-  tokenPromise = new Promise((resolve, reject) => {
-    let done = false;
-    const finish = (fn, v) => {
-      if (done) return;
-      done = true;
-      tokenPromise = null; // 完成后允许下一次 401 重新弹窗
-      fn(v);
-    };
-    $('tokenInput').value = getToken();
-    $('tokenMsg').hidden = true;
-    onModalClose('tokenPanel', () => finish(reject, new Error('需要访问令牌才能继续使用')));
-    $('btnTokenSave').onclick = () => {
-      const v = $('tokenInput').value.trim();
-      if (!v) {
-        $('tokenMsg').hidden = false;
-        $('tokenMsg').textContent = '令牌不能为空（在 manager/config.json 的 accessToken 字段查看）';
-        return;
-      }
-      saveToken(v);
-      closeModal('tokenPanel');
-      finish(resolve, v);
-    };
-    openModal('tokenPanel');
-    setTimeout(() => $('tokenInput').focus(), 0);
-  });
-}
-
 /** 统一请求封装：后端约定 {ok:true,data} / {ok:false,error}；非成功时抛中文错误。
- *  自动携带访问令牌；401 时弹出让用户输入一次后重试。
  *  默认 5 分钟超时：服务端长时间无响应（查重/同步卡住）时不会让界面无限等待；
- *  可用 options.timeoutMs 覆盖（0 = 不超时）。 */
+ *  可用 options.timeoutMs 覆盖（0 = 不超时）。
+ *  说明：本工具只在本机自用，已移除访问令牌鉴权，请求不再携带任何凭据。 */
 const API_TIMEOUT_MS = 5 * 60 * 1000;
 async function api(url, options = {}) {
   const timeoutMs = options.timeoutMs != null ? Number(options.timeoutMs) : API_TIMEOUT_MS;
-  const authed = (opts) => {
-    const t = getToken();
-    if (!t) return opts;
-    const headers = new Headers(opts.headers || {});
-    headers.set('Authorization', `Bearer ${t}`);
-    return { ...opts, headers };
-  };
-  const request = (opts) => {
-    // 自定义字段不传给 fetch（fetch 会忽略，但保持请求对象干净）
-    const { timeoutMs: _timeout, _retried, ...fetchOpts } = opts;
-    if (timeoutMs > 0 && !fetchOpts.signal && typeof AbortSignal.timeout === 'function') {
-      fetchOpts.signal = AbortSignal.timeout(timeoutMs);
-    }
-    return fetch(url, authed(fetchOpts));
-  };
+  // 自定义字段不传给 fetch（fetch 会忽略，但保持请求对象干净）
+  const { timeoutMs: _timeout, ...fetchOpts } = options;
+  if (timeoutMs > 0 && !fetchOpts.signal && typeof AbortSignal.timeout === 'function') {
+    fetchOpts.signal = AbortSignal.timeout(timeoutMs);
+  }
   let res;
   try {
-    res = await request(options);
+    res = await fetch(url, fetchOpts);
   } catch (e) {
     if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
     throw e;
-  }
-  if (res.status === 401 && !options._retried) {
-    await askToken(); // 用户放弃时抛错，调用方按普通错误提示
-    try {
-      res = await request({ ...options, _retried: true });
-    } catch (e) {
-      if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
-      throw e;
-    }
-  }
-  if (res.status === 401) {
-    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 忽略 */ }
-    throw new Error('访问令牌无效，请重新输入');
   }
   let body = null;
   try { body = await res.json(); } catch (e) { /* 非 JSON 按错误处理 */ }
@@ -164,12 +97,39 @@ function toast(msg, type = 'info', opts = {}) {
   wrap.appendChild(el);
   while (wrap.children.length > 5) wrap.firstElementChild.remove();
 
-  const duration = opts.duration != null
-    ? opts.duration
-    : type === 'err' ? 0 : type === 'warn' ? 7000 : 4500;
+  // 带操作按钮的提示（如「撤销移动」）不再自动消失：旧实现 12~15 秒后按钮随提示一起消失，
+  // 稍微犹豫一下或离开座位就错过唯一的撤销入口；现在改为常驻，直到点按钮或点 × 关闭。
+  // 上方「最多保留 5 条」的逻辑会兜底，常驻的提示不会无限堆积。
+  const duration = opts.action
+    ? 0
+    : opts.duration != null ? opts.duration : type === 'err' ? 0 : type === 'warn' ? 7000 : 4500;
   if (duration > 0) setTimeout(dismiss, duration);
   return el;
 }
+
+/* ---------------- 全局异常兜底 ----------------
+ * 全站没有 try/catch 的异步回调一旦抛错，以前只会静默留在控制台，
+ * 用户看到的现象是「点了没反应」；这里统一转成一条错误提示，并对重复错误做 3 秒去重，
+ * 避免同一个异常在循环里刷屏。 */
+let lastGlobalErr = '';
+let lastGlobalErrAt = 0;
+function reportGlobalError(msg) {
+  const text = String(msg || '未知错误');
+  const now = Date.now();
+  if (text === lastGlobalErr && now - lastGlobalErrAt < 3000) return;
+  lastGlobalErr = text;
+  lastGlobalErrAt = now;
+  toast(`操作失败：${text}`, 'err');
+}
+window.addEventListener('unhandledrejection', (e) => {
+  const reason = e.reason;
+  reportGlobalError(reason && (reason.message || reason));
+});
+window.addEventListener('error', (e) => {
+  // 图片等资源加载失败已由各自的 onerror 处理，这里只兜脚本运行时异常
+  if (e.target && e.target !== window) return;
+  reportGlobalError(e.message || '脚本异常');
+});
 
 function fmtSize(bytes) {
   if (!bytes) return '0 B';
@@ -197,6 +157,20 @@ function fmtBatchId(id) {
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/**
+ * 外链地址白名单校验：只放行 http/https。
+ * 以图搜源、作者主页这类地址来自外部站点，若夹带 javascript: / data: 协议，
+ * 直接塞进 href 会在点击时执行脚本；校验不通过时返回空串，调用方应改为展示纯文本。
+ */
+function safeHttpUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s, location.href);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? s : '';
+  } catch (e) { return ''; }
 }
 
 /** 图片加载失败时的统一占位图（灯箱原图错误由自身逻辑处理） */
@@ -1240,6 +1214,72 @@ function confirmDialog({ title = '确认操作', message = '', detail = '', okTe
   });
 }
 
+/**
+ * 自定义输入弹窗（替代原生 prompt），返回 Promise<{ ok: boolean, value: string }>；取消时 ok=false。
+ * 原生 prompt 不能换行、不能做长度校验、在手机浏览器里长文本难输入，
+ * 这里复用 #confirmPanel 的壳子，动态插一个 input / textarea。
+ * 选项：title / message / label / value / multiline / placeholder / maxLength / okText
+ */
+function promptDialog(opts = {}) {
+  const {
+    title = '输入内容', message = '', label = '', value = '',
+    multiline = false, placeholder = '', maxLength = 300, okText = '确定'
+  } = opts;
+  return new Promise((resolve) => {
+    let settled = false;
+    let input = null;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      const v = ok && input ? String(input.value || '') : '';
+      closeModal('confirmPanel', true, true);
+      resolve({ ok, value: v });
+    };
+    $('confirmTitle').textContent = title;
+
+    // 全部用 DOM API 构建：value 里可能带有用户之前填的引号/尖括号，拼 innerHTML 容易出转义问题
+    const body = $('confirmBody');
+    body.innerHTML = '';
+    if (message) {
+      const p = document.createElement('p');
+      p.textContent = message;
+      body.appendChild(p);
+    }
+    const field = document.createElement('label');
+    field.className = 'opt';
+    field.style.marginTop = message ? '10px' : '0';
+    if (label) {
+      const lab = document.createElement('span');
+      lab.className = 'opt-label';
+      lab.textContent = label;
+      field.appendChild(lab);
+    }
+    input = document.createElement(multiline ? 'textarea' : 'input');
+    if (multiline) input.rows = 4;
+    else input.type = 'text';
+    input.value = value;
+    input.placeholder = placeholder;
+    input.maxLength = maxLength;
+    field.appendChild(input);
+    body.appendChild(field);
+
+    $('confirmOk').textContent = okText;
+    $('confirmOk').className = 'btn primary';
+    $('confirmOk').onclick = () => finish(true);
+    // 用 onModalClose 覆盖上一次的钩子，每次弹窗只保留当前这一份回调
+    onModalClose('confirmPanel', () => finish(false));
+    openModal('confirmPanel', { skipHistory: true });
+    // 回车提交：单行直接回车提交，多行用 Ctrl+Enter（避免换行时误提交）
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        finish(true);
+      }
+    });
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+  });
+}
+
 /** 通用结果面板：rows 为 {status:'ok'|'skip'|'fail', title, note} */
 function showResult(title, rows) {
   $('resultTitle').textContent = title;
@@ -1349,6 +1389,7 @@ const state = {
   grouped: readStorage('lti.grouped', '0') === '1',
   viewMode: readStorage('lti.viewMode', 'cover'),
   pageLimit: PAGE_SIZE,
+  gridRendered: null, // 上一次网格渲染的快照，供「加载更多」判断能否增量追加
   catCounts: null,
   stats: null,
   themeLoaded: false,
@@ -1370,6 +1411,11 @@ const state = {
 const THEME_KEY = 'lti.theme';
 function applyTheme(t) {
   document.documentElement.dataset.theme = t;
+  // 让原生控件（滚动条、下拉列表）跟随主题，与 index.html 头部的内联主题脚本保持一致
+  document.documentElement.style.colorScheme = t;
+  // 同步移动端浏览器地址栏的配色，避免深色主题下顶部仍是一条亮蓝
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', t === 'dark' ? '#14171d' : '#66ccff');
   const use = $('btnTheme') && $('btnTheme').querySelector('use');
   if (use) use.setAttribute('href', t === 'dark' ? '#i-sun' : '#i-moon');
   try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* 忽略 */ }
@@ -1389,7 +1435,12 @@ $('linkType').addEventListener('change', () => {
 
 /* ---------- 进行中任务的关页保护 ---------- */
 window.addEventListener('beforeunload', (e) => {
-  if (state.uploading || state.convert.running || state.gitSyncing || state.rotate.running || state.dupScanning) {
+  // 除了进行中的任务，还要检查「未保存的弹窗修改」：
+  // 原来只判断任务状态，作者/出处填了一半直接刷新页面会被静默丢弃
+  const dirtyModal = [...modalGuards.values()].some((g) => {
+    try { return g.dirty(); } catch (err) { return false; }
+  });
+  if (state.uploading || state.convert.running || state.gitSyncing || state.rotate.running || state.dupScanning || dirtyModal) {
     e.preventDefault();
     e.returnValue = ''; // 触发浏览器"离开确认"原生提示
   }
@@ -1432,6 +1483,21 @@ function syncUrlState(mode = 'replace') {
   if (rel) u.searchParams.set('img', rel);
   else u.searchParams.delete('img');
 
+  // 筛选/搜索/排序条件也写进 URL：刷新页面、从灯箱后退回来时不必重新选一遍。
+  // 参数名取短名保持链接可读；值为默认值时直接删掉参数，避免 URL 被塞满。
+  const put = (key, val) => {
+    if (val) u.searchParams.set(key, String(val));
+    else u.searchParams.delete(key);
+  };
+  put('kw', state.keyword);
+  put('fmt', state.format !== 'all' ? state.format : '');
+  put('size', state.minSize || '');
+  put('w', state.minWidth || '');
+  put('color', state.colorFilter);
+  put('meta', state.metaFilter);
+  put('tag', state.tagFilter);
+  put('sort', state.sort !== 'numAsc' ? state.sort : '');
+
   const next = u.pathname + (u.search || '');
   const cur = location.pathname + location.search;
   if (next === cur) return;
@@ -1457,6 +1523,29 @@ async function applyUrlState(opts = {}) {
     const img = p.get('img') || '';
     const monthChanged = month !== state.month;
     state.month = month;
+
+    // 恢复筛选/搜索/排序（与 syncUrlState 写入的参数一一对应）。
+    // 下拉类参数用控件里实际存在的 option 值做白名单，防止手改 URL 塞进非法值时
+    // 界面状态和控件显示对不上；关键词只保留合理长度。
+    const pick = (id, val, def) => {
+      const el = $(id);
+      if (!el) return def;
+      return [...el.options].some((o) => o.value === val) ? val : def;
+    };
+    const nextFilters = {
+      keyword: (p.get('kw') || '').trim().slice(0, 200),
+      format: pick('fmtFilter', p.get('fmt') || 'all', 'all'),
+      minSize: Number(p.get('size')) > 0 ? Number(p.get('size')) : 0,
+      minWidth: Number(p.get('w')) > 0 ? Number(p.get('w')) : 0,
+      colorFilter: pick('colorFilter', p.get('color') || '', ''),
+      metaFilter: pick('metaFilter', p.get('meta') || '', ''),
+      tagFilter: (p.get('tag') || '').trim().slice(0, 100),
+      sort: pick('sortSel', p.get('sort') || 'numAsc', 'numAsc')
+    };
+    let filtersChanged = false;
+    for (const k of Object.keys(nextFilters)) {
+      if (state[k] !== nextFilters[k]) { state[k] = nextFilters[k]; filtersChanged = true; }
+    }
     if (currentViewName() !== view) {
       activateView(view, { keepScroll: true, keepUrl: true });
       if (view === 'library') await refreshLibrary();
@@ -1467,8 +1556,9 @@ async function applyUrlState(opts = {}) {
       setDir(dir, { keepScroll: true });
     } else if (!dir && state.dir) {
       setDir('', { keepScroll: true });
-    } else if (monthChanged) {
+    } else if (monthChanged || filtersChanged) {
       renderCatChips();
+      updateFilterControls();
       applyFilters();
     }
     if (img) {
@@ -2882,6 +2972,8 @@ function applyFilters() {
   state.pageLimit = PAGE_SIZE;
   updateFilterControls();
   renderGrid();
+  // 筛选/排序变了就同步到 URL（replaceState，不产生多余历史记录），刷新后可原样恢复
+  syncUrlState('replace');
 }
 
 /** 卡片副标题：分类目录已由 meta 显示，只保留表情包主题等额外信息 */
@@ -2925,7 +3017,7 @@ function cellHtml(row) {
       aria-label="${sel ? '取消选择' : '选择'} ${escapeHtml(row.name)}">${icon('check')}</button>
     <button class="cell-open" type="button" data-preview="1" tabindex="-1" aria-hidden="true" title="预览大图">${icon('expand')}</button>
     <button class="cell-more" type="button" data-more="1" tabindex="-1" aria-hidden="true" title="更多操作">${icon('more')}</button>
-    <img class="cell-img" loading="lazy" alt="${escapeHtml(altText)}"
+    <img class="cell-img" loading="lazy" decoding="async" alt="${escapeHtml(altText)}"
       src="/api/thumb?p=${encodeURIComponent(row.rel)}&w=360&v=${Math.round(row.mtime || 0)}" />
     <div class="cell-info">
       <div class="cell-name" title="${escapeHtml(row.rel)}">${escapeHtml(row.name)}</div>
@@ -2935,41 +3027,105 @@ function cellHtml(row) {
   </div>`;
 }
 
-function renderGrid() {
+/** 分组标题旁的计数文案：显示数量少于总数时提示还能继续加载 */
+function groupCountText(shownCount, allCount) {
+  return shownCount < allCount
+    ? `${shownCount}/${allCount} 张（继续加载显示更多）`
+    : `${shownCount} 张`;
+}
+
+/**
+ * 渲染图库网格
+ * @param {{append?: boolean}} opts append=true 仅用于「加载更多」：
+ *   只把新增的卡片追加到现有 DOM 末尾，不重写已经渲染好的卡片。
+ *   旧实现每点一次「加载更多」就整块 innerHTML 重建，已加载的几百张卡片会被销毁再重建
+ *   （图片重新解码、滚动位置抖动），图库越大越明显。
+ */
+function renderGrid(opts = {}) {
   const grid = $('libGrid');
   grid.classList.toggle('contain', state.viewMode === 'contain');
   const grouped = state.grouped && !state.dir;
   const total = state.lib.length;
   let shown = 0;
-  let html = '';
 
+  // 分组模式下先把列表按分类切开：两种渲染路径（增量/全量）都要用到
+  const groups = new Map();
   if (total && grouped) {
-    // 分组模式：每组均分 pageLimit，保证首屏能看到所有分类，又不会一次插入上千张
-    const groups = new Map();
     for (const r of state.lib) {
       const k = groupKeyOf(r);
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(r);
     }
-    const perGroup = state.pageLimit >= total ? Infinity : Math.max(1, Math.ceil(state.pageLimit / Math.max(1, groups.size)));
-    for (const [k, all] of groups) {
-      const items = all.slice(0, perGroup);
-      shown += items.length;
-      const countText = items.length < all.length
-        ? `${items.length}/${all.length} 张（继续加载显示更多）`
-        : `${items.length} 张`;
-      html += `<section class="grid-group" role="group" aria-label="${escapeHtml(groupLabelOf(k))}">
-        <div class="grid-group-head"><span>${escapeHtml(groupLabelOf(k))}</span><span class="muted">${countText}</span></div>
+  }
+  // 每组应显示的条数：pageLimit 均分给所有分组，保证首屏能看到所有分类，又不会一次插入上千张
+  const perGroup = grouped
+    ? (state.pageLimit >= total ? Infinity : Math.max(1, Math.ceil(state.pageLimit / Math.max(1, groups.size))))
+    : Infinity;
+
+  // 增量追加的前提：列表对象没变（state.lib 引用相同）、分组/视图模式没变、总数一致、
+  // pageLimit 确实变大，并且网格里确实已有卡片。任一条件不满足（筛选、排序、切目录、
+  // 搜索、刷新列表）都退回全量重建，保证显示结果始终和 state.lib 一致。
+  const prev = state.gridRendered;
+  const canAppend = !!opts.append && !!prev
+    && prev.libRef === state.lib
+    && prev.grouped === grouped
+    && prev.viewMode === state.viewMode
+    && prev.total === total
+    && state.pageLimit > prev.pageLimit
+    && grid.childElementCount > 0;
+
+  if (canAppend) {
+    // —— 增量路径：只拼新增部分，已有 DOM 原样保留 ——
+    if (grouped) {
+      const sections = [...grid.querySelectorAll(':scope > .grid-group')];
+      let idx = 0;
+      for (const [k, all] of groups) {
+        const sec = sections[idx++];
+        if (!sec) break;
+        const inner = sec.querySelector('.grid-inner');
+        if (!inner) continue;
+        const oldCount = prev.groupCounts.get(k) || 0;
+        const newCount = Math.min(perGroup, all.length);
+        if (newCount > oldCount) {
+          inner.insertAdjacentHTML('beforeend', all.slice(oldCount, newCount).map(cellHtml).join(''));
+        }
+        // 顺便刷新该分组标题里的数量文案
+        const cnt = sec.querySelector('.grid-group-head .muted');
+        if (cnt) cnt.textContent = groupCountText(newCount, all.length);
+        shown += newCount;
+      }
+    } else {
+      const inner = grid.querySelector('.grid-inner');
+      const rows = state.lib.slice(prev.shown, Math.min(prev.shown + (state.pageLimit - prev.pageLimit), total));
+      if (inner && rows.length) inner.insertAdjacentHTML('beforeend', rows.map(cellHtml).join(''));
+      shown = Math.min(prev.shown + rows.length, total);
+    }
+  } else {
+    // —— 全量路径：列表/筛选/模式变化时走这里 ——
+    let html = '';
+    if (total && grouped) {
+      for (const [k, all] of groups) {
+        const items = all.slice(0, perGroup);
+        shown += items.length;
+        html += `<section class="grid-group" role="group" aria-label="${escapeHtml(groupLabelOf(k))}">
+        <div class="grid-group-head"><span>${escapeHtml(groupLabelOf(k))}</span><span class="muted">${groupCountText(items.length, all.length)}</span></div>
         <div class="grid-inner" role="presentation">${items.map(cellHtml).join('')}</div>
       </section>`;
+      }
+    } else if (total) {
+      const rows = state.lib.slice(0, state.pageLimit);
+      shown = rows.length;
+      html = `<div class="grid-inner" role="presentation">${rows.map(cellHtml).join('')}</div>`;
     }
-  } else if (total) {
-    const rows = state.lib.slice(0, state.pageLimit);
-    shown = rows.length;
-    html = `<div class="grid-inner" role="presentation">${rows.map(cellHtml).join('')}</div>`;
+    grid.innerHTML = html;
   }
 
   state.gridShown = shown;
+  // 记录本次渲染状态，供下一次「加载更多」判断能否增量
+  const groupCounts = new Map();
+  if (grouped) for (const [k, all] of groups) groupCounts.set(k, Math.min(perGroup, all.length));
+  state.gridRendered = { libRef: state.lib, grouped, viewMode: state.viewMode, total, pageLimit: state.pageLimit, shown, groupCounts };
+
   const colorNote = state.colorAnalyzing ? ` · 颜色分析中 ${state.colorDone}/${state.colorTotal}` : '';
   $('libCount').textContent = `${total} 张${total > shown ? `（已显示 ${shown}）` : ''}${colorNote}`;
   const allHint = `全选当前筛选结果，共 ${total} 张${total > shown ? `（当前显示 ${shown} 张）` : ''}`;
@@ -2981,10 +3137,10 @@ function renderGrid() {
 
   if (!total) {
     grid.innerHTML = '';
+    state.gridRendered = null;
     updateBulkbar();
     return;
   }
-  grid.innerHTML = html;
   updateBulkbar();
 }
 
@@ -3266,7 +3422,8 @@ $('btnGroup').addEventListener('click', () => {
 });
 $('btnLoadMore').addEventListener('click', () => {
   state.pageLimit += PAGE_SIZE;
-  renderGrid();
+  // append=true：只把新增的卡片追加到已有网格末尾，避免整块重建带来的闪烁与重复解码
+  renderGrid({ append: true });
 });
 $('btnTreeToggle').addEventListener('click', () => {
   const dirs = allDirPaths();
@@ -3294,12 +3451,24 @@ const lbPointers = new Map();
 let lbPinch = null;
 let lbSwipe = null;
 let lbPushedHistory = false;
+let lbPreloadListener = null; // 当前等待大图 load 的预加载回调，翻页时替换，避免叠加
+
+// 按 libAll 数组对象缓存 rel → 行 的索引：
+// WeakMap 的键是数组引用，刷新列表后 state.libAll 换成了新数组，旧缓存会自动被回收失效。
+const lbRowIndex = new WeakMap();
 
 /** 灯箱当前图片的元数据：优先用 openLightbox 传入的自定义行（查重面板等），否则查图库全量列表 */
 function lbRowOf(rel) {
   const rows = state.lb && state.lb.rows;
   if (rows && rows.has(rel)) return rows.get(rel);
-  return state.libAll.find((r) => r.rel === rel) || {};
+  // 原实现每次调用都对全库做一次 find（切一张图会调用 3~4 次），图库大了会明显掉帧
+  let map = lbRowIndex.get(state.libAll);
+  if (!map) {
+    map = new Map();
+    for (const r of state.libAll) map.set(r.rel, r);
+    lbRowIndex.set(state.libAll, map);
+  }
+  return map.get(rel) || {};
 }
 
 function previewUrl(rel, w = 1800) {
@@ -3310,12 +3479,6 @@ function previewUrl(rel, w = 1800) {
 
 function rawUrl(rel) {
   return `/api/raw?p=${encodeURIComponent(rel)}`;
-}
-
-/** 原图地址：<img src>/下载/新标签打开无法带 Authorization 头，令牌走 query */
-function rawUrlAuthed(rel) {
-  const t = getToken();
-  return rawUrl(rel) + (t ? `&token=${encodeURIComponent(t)}` : '');
 }
 
 /**
@@ -3406,7 +3569,7 @@ function renderLightbox() {
   const rel = state.lb.list[state.lb.pos];
   if (!rel) return;
   const row = lbRowOf(rel);
-  const nextSrc = state.lb.actual ? rawUrlAuthed(rel) : previewUrl(rel);
+  const nextSrc = state.lb.actual ? rawUrl(rel) : previewUrl(rel);
   if ($('lbImg').getAttribute('src') !== nextSrc) $('lbImg').src = nextSrc;
   $('lbImg').alt = state.alts[rel] || row.name || rel;
   $('lbTitle').textContent = row.name || rel;
@@ -3418,11 +3581,29 @@ function renderLightbox() {
 
   applyLbTransform();
   if (!$('lbInfo').hidden) renderLbInfo(rel); // 信息面板展开时同步刷新
-  // 预加载前后各一张，翻页不闪白
-  [-1, 1].forEach((d) => {
-    const r = state.lb.list[(state.lb.pos + d + state.lb.list.length) % state.lb.list.length];
-    if (r && r !== rel) { const img = new Image(); img.src = previewUrl(r); }
-  });
+  scheduleLbPreload(rel);
+}
+
+/**
+ * 预加载灯箱的下一张。
+ * 旧实现每次渲染都立刻并发预加载前后各一张（都是 1800px），快速连按方向键就会在服务端
+ * 堆积一串没人看的大图重编码任务；现在只在「当前大图加载完成」后才预加载下一张，
+ * 既保留翻页不闪白的体验，又不会产生无效请求。
+ */
+function scheduleLbPreload(rel) {
+  const lbImg = $('lbImg');
+  // 清掉上一次还没触发的监听，避免连续翻页时叠加多个回调
+  if (lbPreloadListener) { lbImg.removeEventListener('load', lbPreloadListener); lbPreloadListener = null; }
+  const next = state.lb.list[(state.lb.pos + 1) % state.lb.list.length];
+  if (!next || next === rel) return;
+  const run = () => {
+    // 等待期间可能又翻页或关闭了灯箱，这时放弃本次预加载
+    if (state.lb.list[state.lb.pos] !== rel || $('lightbox').hidden) return;
+    const img = new Image();
+    img.src = previewUrl(next);
+  };
+  if (lbImg.complete) run();
+  else { lbPreloadListener = run; lbImg.addEventListener('load', run, { once: true }); }
 }
 
 /* ---------- 灯箱信息面板 ---------- */
@@ -3551,7 +3732,7 @@ function lbSetActual(on) {
   state.lb.x = 0;
   state.lb.y = 0;
   $('lbStage').classList.toggle('loading', want);
-  $('lbImg').src = want ? rawUrlAuthed(rel) : previewUrl(rel);
+  $('lbImg').src = want ? rawUrl(rel) : previewUrl(rel);
   applyLbTransform();
   updateLbMeta(rel);
 }
@@ -3675,7 +3856,7 @@ $('lbDownload').addEventListener('click', () => {
   if (!rel) return;
   const row = lbRowOf(rel);
   const a = document.createElement('a');
-  a.href = rawUrlAuthed(rel);
+  a.href = rawUrl(rel);
   a.download = row.name || rel.split('/').pop();
   document.body.appendChild(a);
   a.click();
@@ -3683,7 +3864,7 @@ $('lbDownload').addEventListener('click', () => {
 });
 $('lbOpen').addEventListener('click', () => {
   const rel = state.lb.list[state.lb.pos];
-  if (rel) window.open(rawUrlAuthed(rel), '_blank', 'noopener');
+  if (rel) window.open(rawUrl(rel), '_blank', 'noopener');
 });
 
 $('lbImg').addEventListener('load', () => {
@@ -3739,11 +3920,16 @@ $('lbTrash').addEventListener('click', async () => {
  * 6. 批量操作
  * ================================================================ */
 
-function undoTrashBatch(batchId) {
+/**
+ * 撤销一次“移入回收站”：整批恢复该批次。
+ * @param {string} batchId 回收站批次号
+ * @param {number} [undoOf] 历史面板里被撤销那条记录的时间戳（用于在历史里标记“已撤销”）
+ */
+function undoTrashBatch(batchId, undoOf) {
   return api('/api/trash/restore-batch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ batchId })
+    body: JSON.stringify({ batchId, undoOf: undoOf || undefined })
   }).then(({ results }) => {
     const okN = results.filter((r) => !r.error).length;
     const renN = results.filter((r) => r.renamed).length;
@@ -3761,15 +3947,18 @@ function renameUndoPairs(mapping) {
     .filter((p) => p.from && p.to && p.from !== p.to);
 }
 
-/** 撤销移动/编号规整/手动排序：按当前路径 → 旧路径批量还原 */
-async function undoRenamePairs(pairs, label = '操作') {
+/**
+ * 撤销移动/编号规整/手动排序：按当前路径 → 旧路径批量还原。
+ * @param {number} [undoOf] 历史面板里被撤销那条记录的时间戳（用于在历史里标记“已撤销”）
+ */
+async function undoRenamePairs(pairs, label = '操作', undoOf) {
   const list = (Array.isArray(pairs) ? pairs : []).filter((p) => p && p.from && p.to && p.from !== p.to);
   if (!list.length) return toast('没有可撤销的改名记录', 'warn');
   try {
     const r = await api('/api/undo/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pairs: list }),
+      body: JSON.stringify({ pairs: list, undoOf: undoOf || undefined }),
       timeoutMs: 180000
     });
     toast(`已撤销${label}：恢复 ${r.restored} 张`, 'ok');
@@ -4183,6 +4372,12 @@ setModalGuard('dupPanel',
   '重复检测仍在扫描，关闭面板会丢失本次结果。',
   '服务端可能继续扫描；建议等结果出来后再关闭。');
 
+// 查重“已用时”计时器提到模块级：面板被关闭时也要能停掉，避免它在后台空转
+let dupTimer = null;
+onModalClose('dupPanel', () => {
+  if (dupTimer) { clearInterval(dupTimer); dupTimer = null; }
+});
+
 /**
  * 单张图片查重：只刷新这一张的指纹并与图库索引比对，
  * 不做全库解码重扫（上传前查重用的同一套指纹）。
@@ -4263,11 +4458,15 @@ function renderSourceResults() {
   }
   box.innerHTML = results.map((x, i) => {
     const artistTag = (x.tags || []).find((t) => /^artist:/i.test(t));
+    // 外部检索结果一律做转义与协议校验（来源站点不受我们控制）
+    const pageUrl = safeHttpUrl(x.pageUrl);
     return `<div class="source-row" data-i="${i}">
       <div class="source-head">
-        <span class="source-sim">${x.similarity}%</span>
+        <span class="source-sim">${escapeHtml(x.similarity)}%</span>
         <span class="source-site">${escapeHtml(x.site || '')}</span>
-        <a class="source-link" href="${escapeHtml(x.pageUrl)}" target="_blank" rel="noopener">${escapeHtml(x.pageUrl)}</a>
+        ${pageUrl
+          ? `<a class="source-link" href="${escapeHtml(pageUrl)}" target="_blank" rel="noopener">${escapeHtml(pageUrl)}</a>`
+          : `<span class="source-link">${escapeHtml(x.pageUrl || '')}</span>`}
       </div>
       <div class="source-tags">
         ${(x.tags || []).slice(0, 24).map((t) => `<span class="source-tag">${escapeHtml(t)}</span>`).join('')}
@@ -4361,7 +4560,7 @@ $('btnDupScan').addEventListener('click', async () => {
     <div class="skeleton" style="width:42px;height:42px;border-radius:50%"></div>
     <div class="dup-wait">正在扫描（首次会建立裁切指纹与比对缩略图，可能需要几十秒）…</div></div>`;
   const dupStarted = Date.now();
-  const dupTimer = setInterval(() => {
+  dupTimer = setInterval(() => {
     const el = $('dupBody').querySelector('.dup-wait');
     if (el) el.textContent = `正在扫描…已用时 ${Math.round((Date.now() - dupStarted) / 1000)} 秒（首次可能需要几十秒）`;
   }, 1000);
@@ -4483,7 +4682,7 @@ async function appendIgnoredSection() {  let ignored;
             alt="${escapeHtml(it.name)}" tabindex="0" role="button"
             title="点击预览大图" aria-label="预览 ${escapeHtml(it.name)}" />
           <div class="name" title="${escapeHtml(it.rel)}">${escapeHtml(it.name)}</div>
-          <div class="muted">${it.sizeText || ''}</div>
+          <div class="muted">${escapeHtml(it.sizeText || '')}</div>
           <button class="btn small" type="button" data-unignore="${escapeHtml(it.rel)}">取消忽略</button>
         </div>`).join('')}
     </div>`;
@@ -4607,7 +4806,7 @@ function renderDupGroups(groups, label, ignorable = false) {
               ${it.isCrop ? '<span class="tag dup" title="识别为从完整原图截取出的局部图">截取</span>' : ''}
             </div>
             <div class="name" title="${escapeHtml(it.rel)}">${escapeHtml(it.name)}${i === best ? ' ⭐' : ''}</div>
-            <div class="muted">${it.w && it.h ? `${it.w}×${it.h} · ` : ''}${it.orientation ? `${ORIENTATION_LABELS[it.orientation] || ''} · ` : ''}${it.sizeText || ''}</div>
+            <div class="muted">${it.w && it.h ? `${it.w}×${it.h} · ` : ''}${it.orientation ? `${ORIENTATION_LABELS[it.orientation] || ''} · ` : ''}${escapeHtml(it.sizeText || '')}</div>
           </div>`).join('')}
       </div>`;
 
@@ -4855,7 +5054,7 @@ function renderTrash(rows) {
               src="/api/trash/thumb?b=${encodeURIComponent(r.batchId)}&f=${encodeURIComponent(r.flat)}" />
             <div class="trash-info">
               <div class="path" title="${escapeHtml(r.rel)}">${escapeHtml(r.rel)}</div>
-              <div class="meta">${r.sizeText || ''} · ${fmtTime(r.trashedAt)} · ${days} 天后自动清理</div>
+              <div class="meta">${escapeHtml(r.sizeText || '')} · ${fmtTime(r.trashedAt)} · ${days} 天后自动清理</div>
             </div>
             <div class="trash-actions">
               <button class="btn small" type="button" data-restore="${escapeHtml(r.batchId)}" data-flat2="${escapeHtml(r.flat)}">恢复</button>
@@ -6023,9 +6222,9 @@ function renderStats(s) {
     return seg;
   }).join('');
   const legend = cats.map(([cat, v], i) => `
-    <button class="legend-item" type="button" data-cat="${escapeHtml(cat)}" title="${escapeHtml(CAT_NAMES[cat] || cat)}：${v.count} 张 · ${v.sizeText || fmtSize(v.size)}">
+    <button class="legend-item" type="button" data-cat="${escapeHtml(cat)}" title="${escapeHtml(CAT_NAMES[cat] || cat)}：${v.count} 张 · ${escapeHtml(v.sizeText || fmtSize(v.size))}">
       <span class="legend-dot" style="background:${PALETTE[i % PALETTE.length]}"></span>
-      <span class="legend-name">${CAT_NAMES[cat] || cat}</span>
+      <span class="legend-name">${escapeHtml(CAT_NAMES[cat] || cat)}</span>
       <span class="legend-val">${v.count} 张</span>
       <span class="legend-pct">${(v.count / total * 100).toFixed(1)}%</span>
     </button>`).join('');
@@ -6050,7 +6249,7 @@ function renderStats(s) {
   $('catDetail').innerHTML = cats.map(([cat, v], i) => `
     <button class="cat-detail-row" type="button" data-cat="${escapeHtml(cat)}">
       <span class="cat-detail-name">
-        <span class="legend-dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${CAT_NAMES[cat] || cat}
+        <span class="legend-dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${escapeHtml(CAT_NAMES[cat] || cat)}
       </span>
       <div class="cat-detail-usage">
         <div class="usage-head">
@@ -6059,7 +6258,7 @@ function renderStats(s) {
         </div>
         <div class="usage-track"><div class="usage-fill" style="width:${Math.min(100, v.usage)}%"></div></div>
       </div>
-      <span class="cat-detail-val"><b>${v.count}</b> 张 · ${v.sizeText || fmtSize(v.size)}</span>
+      <span class="cat-detail-val"><b>${v.count}</b> 张 · ${escapeHtml(v.sizeText || fmtSize(v.size))}</span>
     </button>`).join('') || '<div class="empty">暂无数据</div>';
 
   // —— 最近更新 ——
@@ -6075,7 +6274,7 @@ function renderStats(s) {
             <span>${fmtTime(r.mtime)}</span>
           </span>
         </span>
-        <span class="recent-size">${r.sizeText || fmtSize(r.size)}</span>
+        <span class="recent-size">${escapeHtml(r.sizeText || fmtSize(r.size))}</span>
       </button>`;
   }).join('') || '<div class="empty">暂无数据</div>';
 
@@ -6087,10 +6286,10 @@ function renderStats(s) {
     $('trendSummary').textContent =
       `${monthly[0].label} – ${monthly[monthly.length - 1].label} · ${activeMonths} 个月有新增`;
     const rowHtml = (m) => `
-      <div class="bar-row${m.count ? ' clickable' : ' zero-run'}"${m.count ? ` data-month="${escapeHtml(m.key)}"` : ''} title="${escapeHtml(m.key)}：${m.count} 张 · ${m.sizeText || fmtSize(m.size)}">
+      <div class="bar-row${m.count ? ' clickable' : ' zero-run'}"${m.count ? ` data-month="${escapeHtml(m.key)}"` : ''} title="${escapeHtml(m.key)}：${m.count} 张 · ${escapeHtml(m.sizeText || fmtSize(m.size))}">
         <span>${escapeHtml(m.label.slice(5))} 月</span>
         <div class="bar-track"><div class="bar-fill${m.count ? '' : ' zero'}" style="width:${m.count ? (m.count / maxC * 100).toFixed(1) : 0}%"></div></div>
-        <span class="bar-val"><b>${m.count}</b> 张 · ${m.sizeText || fmtSize(m.size)}</span>
+        <span class="bar-val"><b>${m.count}</b> 张 · ${escapeHtml(m.sizeText || fmtSize(m.size))}</span>
       </div>`;
     // 连续无新增的月份合并成一行，避免图表被空行拉长
     const runHtml = (rows, first, last) => `
@@ -6197,8 +6396,7 @@ function settingsFormValue() {
     crop: $('setCropThreshold').value,
     onDup: $('setOnDup').value,
     linkFormat: $('setLinkFormat').value,
-    purgeCdn: $('setPurgeCdn').checked,
-    token: $('setToken').value.trim()
+    purgeCdn: $('setPurgeCdn').checked
   });
 }
 
@@ -6214,7 +6412,6 @@ function fillSettings(view) {
   $('setOnDup').value = view['dedup.onExactDuplicate'].value;
   $('setLinkFormat').value = view['linkFormat'].value;
   $('setPurgeCdn').checked = !!view['git.purgeCdn'].value;
-  $('setToken').value = (view['accessToken'] && view['accessToken'].value) || '';
   updateExtApiExample();
   markSettingsClean();
   $('settingsMsg').hidden = true;
@@ -6228,23 +6425,14 @@ setModalGuard('settingsPanel',
 
 /* ---------- 外部上传接口说明（设置面板内） ---------- */
 function updateExtApiExample() {
-  const t = $('setToken').value.trim();
   $('extApiExample').textContent =
 `PicGo → 自定义图床 / ShareX → 自定义上传：
   POST  ${location.origin}/api/external/upload
   文件字段名：file（任意字段名均可）
-  请求头：Authorization: Bearer ${t || '<访问令牌>'}
+  无需任何鉴权头（本工具只在本机自用）
   返回：data.url 即为可用链接（完整结果在 data.results）
   可选参数（query 或表单字段）：category / theme / convert / quality / linkType`;
 }
-$('setToken').addEventListener('input', updateExtApiExample);
-$('btnGenToken').addEventListener('click', () => {
-  const buf = new Uint8Array(16);
-  crypto.getRandomValues(buf);
-  $('setToken').value = [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
-  updateExtApiExample();
-  toast('已生成随机令牌，点"保存设置"后生效', 'ok');
-});
 
 function setCfgByKey(key, value) {
   if (!state.cfg) return;
@@ -6293,12 +6481,9 @@ $('btnSaveSettings').addEventListener('click', async () => {
         'dedup.cropThreshold': Number($('setCropThreshold').value),
         'dedup.onExactDuplicate': $('setOnDup').value,
         'linkFormat': $('setLinkFormat').value,
-        'git.purgeCdn': $('setPurgeCdn').checked,
-        'accessToken': $('setToken').value.trim()
+        'git.purgeCdn': $('setPurgeCdn').checked
       })
     });
-    // 服务端启用/关闭令牌后，本机记住的令牌可能已失效，按新状态同步本地
-    if ($('setToken').value.trim()) saveToken($('setToken').value.trim());
     // 把服务端确认后的值写回内存配置，上传面板立刻使用新默认值
     for (const [key, info] of Object.entries(res.settings || {})) setCfgByKey(key, info.value);
     state.linkType = state.cfg.linkFormat || state.linkType;
@@ -6759,6 +6944,11 @@ function isTypingTarget(el) {
 }
 
 document.addEventListener('keydown', (e) => {
+  // 输入框打字时，除 Esc（关弹窗）和 Tab（切焦点）外的快捷键一律不拦截。
+  // 这一句必须放在最前面：下面要遍历弹窗并读取 z-index，在输入框里每敲一个字都跑一遍
+  // 就会触发强制样式计算，字符串越长输入越卡。
+  if (isTypingTarget(e.target) && e.key !== 'Escape' && e.key !== 'Tab') return;
+
   // 上传队列图片预览：最上层浮层
   if (!$('queuePreview').hidden) {
     if (e.key === 'Escape') { e.preventDefault(); closeQueuePreview(); return; }
@@ -6774,8 +6964,10 @@ document.addEventListener('keydown', (e) => {
   // 按实际层叠顺序决定 Esc/Tab 作用于谁：灯箱和弹窗可能互相叠加
   // （弹窗从灯箱打开时盖住灯箱；在面板里预览大图时灯箱又盖住面板）
   let topModal = null;
-  for (const m of document.querySelectorAll('.modal')) {
-    if (m.hidden) continue;
+  // 只遍历当前打开的弹窗：隐藏的弹窗无需读取样式。
+  // 原来每次按键都要对全部 31 个弹窗逐一 getComputedStyle 取 z-index（强制同步样式计算），
+  // 是按键响应慢的主要来源之一。
+  for (const m of document.querySelectorAll('.modal:not([hidden])')) {
     const z = parseInt(getComputedStyle(m).zIndex, 10) || 0;
     if (!topModal || z >= topModal.z) topModal = { el: m, z };
   }
@@ -6949,7 +7141,13 @@ document.addEventListener('click', (e) => {
   if (!$('cellMenu').hidden && !e.target.closest('#cellMenu') && !e.target.closest('[data-more]')) closeCellMenu();
   if (!$('treeMenu').hidden && !e.target.closest('#treeMenu')) closeTreeMenu();
 });
-window.addEventListener('scroll', () => { closeCellMenu(); closeTreeMenu(); }, true);
+// 滚动 / 拖放开始 → 收起菜单；passive 声明不阻止默认滚动，滚动更顺滑；
+// 没有菜单打开时直接返回，避免每个滚动事件都做 DOM 查询
+window.addEventListener('scroll', () => {
+  if ($('cellMenu').hidden && $('treeMenu').hidden) return;
+  closeCellMenu();
+  closeTreeMenu();
+}, { capture: true, passive: true });
 
 $('cellMenu').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-act]');
@@ -6985,7 +7183,7 @@ $('cellMenu').addEventListener('click', async (e) => {
         await downloadZip(rels);
       } else {
         const a = document.createElement('a');
-        a.href = rawUrlAuthed(rel);
+        a.href = rawUrl(rel);
         a.download = row.name || '';
         document.body.appendChild(a); a.click(); a.remove();
       }
@@ -7014,7 +7212,8 @@ async function downloadZip(rels) {
     body: JSON.stringify({ paths: rels })
   });
   const a = document.createElement('a');
-  a.href = `/api/download/zip?id=${encodeURIComponent(job.id)}${getToken() ? `&token=${encodeURIComponent(getToken())}` : ''}`;
+  // 不再在下载地址里拼 token：鉴权 Cookie 会随同源请求自动带上
+  a.href = `/api/download/zip?id=${encodeURIComponent(job.id)}`;
   document.body.appendChild(a); a.click(); a.remove();
   toast(`服务器打包中，浏览器即将开始下载（${job.count} 张）`, 'ok');
 }
@@ -7061,11 +7260,28 @@ $('btnSpeed').addEventListener('click', runSpeedTest);
 const HISTORY_TYPES = {
   upload: '上传', trash: '回收站', restore: '恢复', purge: '彻底删除',
   move: '移动', convert: '转换', rotate: '旋转', renumber: '规整', reorder: '排序',
-  'rename-theme': '改名', sync: '同步'
+  'rename-theme': '改名', sync: '同步',
+  undo: '撤销', metadata: '标注', maintenance: '维护', settings: '设置'
 };
 let historyOffset = 0;
 let historyEntries = [];
 let historyTotal = 0;
+
+/**
+ * 判断一条历史记录能否撤销。
+ * 只有服务端在记录时同时存下了回滚数据（pairs 或 batchId）且尚未被撤销过的记录，才返回撤销信息；
+ * 老版本写入的历史记录没有这些字段，因此不会出现点了没反应的按钮。
+ */
+function historyUndoOf(en) {
+  if (!en || en.undone) return null;
+  const d = en.detail || {};
+  if (Array.isArray(d.pairs) && d.pairs.length) {
+    const label = { move: '移动', renumber: '编号规整', reorder: '排序' }[en.type] || '操作';
+    return { kind: 'pairs', pairs: d.pairs, label };
+  }
+  if (en.type === 'trash' && d.batchId) return { kind: 'trash', batchId: d.batchId, label: '删除' };
+  return null;
+}
 
 function renderHistory() {
   const type = $('histTypeSel').value;
@@ -7082,10 +7298,13 @@ function renderHistory() {
   $('historyBody').innerHTML = rows.length
     ? rows.map((en) => {
       const rel = en.detail && en.detail.rel;
+      const undo = historyUndoOf(en);
       return `<div class="hist-row">
         <span class="hist-time">${fmtTime(en.ts)}</span>
         <span class="hist-type">${escapeHtml(HISTORY_TYPES[en.type] || en.type)}</span>
         <span class="hist-summary">${escapeHtml(en.summary)}</span>
+        ${en.undone ? '<span class="hist-undone" title="这次操作已经被撤销过">已撤销</span>' : ''}
+        ${undo ? `<button class="btn small ghost" type="button" data-hist-undo="${en.ts}" title="撤销这次操作，把路径/编号改回去">撤销</button>` : ''}
         ${rel ? `<button class="icon-btn" type="button" data-hist-rel="${escapeHtml(rel)}" title="在图片库中查看">${icon('eye', 'sm')}</button>` : ''}
         <button class="icon-btn" type="button" data-hist-copy="${escapeHtml(en.summary || '')}" title="复制摘要">${icon('copy', 'sm')}</button>
       </div>`;
@@ -7115,6 +7334,36 @@ $('btnHistoryMore').addEventListener('click', () => loadHistory(false).catch((e)
 $('histTypeSel').addEventListener('change', renderHistory);
 $('histSearch').addEventListener('input', debounce(renderHistory, 200));
 $('historyBody').addEventListener('click', async (e) => {
+  // 历史面板里的撤销：把这次操作的回滚数据重新发给后端（与 toast 里的撤销是同一套接口）
+  const undoBtn = e.target.closest('[data-hist-undo]');
+  if (undoBtn) {
+    const ts = Number(undoBtn.dataset.histUndo);
+    const en = historyEntries.find((x) => Number(x.ts) === ts);
+    const undo = historyUndoOf(en);
+    if (!undo) return;
+    const go = await confirmDialog({
+      title: '撤销这次操作',
+      message: `撤销「${en.summary}」？`,
+      detail: undo.kind === 'trash'
+        ? '会把这次移入回收站的图片整批恢复回原位置；编号被占用时会自动改号。'
+        : '会把图片改回这次操作之前的路径与编号；目标位置被占用时会整批拒绝。',
+      okText: '撤销',
+      danger: true
+    });
+    if (!go) return;
+    undoBtn.disabled = true;
+    try {
+      if (undo.kind === 'trash') await undoTrashBatch(undo.batchId, ts);
+      else await undoRenamePairs(undo.pairs, undo.label, ts);
+      // 重新拉取历史：被撤销的那条会带上 undone 标记，按钮自动消失
+      await loadHistory(true);
+    } catch (err) {
+      toast(`撤销失败：${err.message}`, 'err');
+      undoBtn.disabled = false;
+    }
+    return;
+  }
+
   const copyBtn = e.target.closest('[data-hist-copy]');
   if (copyBtn) {
     try { await copyText(copyBtn.dataset.histCopy); toast('摘要已复制', 'ok'); }
@@ -7139,6 +7388,26 @@ function setDrawer(open) {
 $('btnTreeDrawer').addEventListener('click', () => setDrawer(true));
 $('drawerMask').addEventListener('click', () => setDrawer(false));
 
+/* ---------- 顶栏高度同步 ----------
+ * 顶栏是 sticky 定位，窗口变窄时会自动换行、高度变大；左侧目录树与图片库工具栏的
+ * 吸顶位置都依赖它（CSS 变量 --topbar-h）。这里实时测量顶栏高度写入变量，
+ * 替代以前写死的 68px / 96px / 100px，避免换行后吸顶元素被顶栏遮住或露出空隙。 */
+(function syncTopbarHeight() {
+  const bar = document.querySelector('.topbar');
+  if (!bar) return;
+  const apply = () => {
+    const h = Math.round(bar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty('--topbar-h', `${h}px`);
+  };
+  apply();
+  if (typeof ResizeObserver === 'function') {
+    // 用 ResizeObserver 而不是只听 resize：顶栏高度还可能因字体加载、内容变化而改变
+    new ResizeObserver(apply).observe(bar);
+  } else {
+    window.addEventListener('resize', apply, { passive: true });
+  }
+})();
+
 /* ---------------- 初始化 ---------------- */
 
 (async function init() {
@@ -7149,8 +7418,9 @@ $('drawerMask').addEventListener('click', () => setDrawer(false));
     $('repoLabel').textContent = `${state.cfg.repo.owner}/${state.cfg.repo.name}`;
     applyUploadDefaults();
     refreshGitStatus();
-    // 上传页默认视图，后台预热一次主题清单（失败不影响使用）
-    ensureThemes();
+    // 原「上传页后台预热主题清单」已移除：那会用 /api/images 把整个图库列表拉一遍，
+    // 而默认视图是上传页，用户常常并不上传表情包；切到图片库时 refreshLibrary 还会再拉一次。
+    // 现在改为选择「表情包」分类时由 optCategory 的 change 事件按需调用 ensureThemes()。
     // 支持 ?view=library&dir=...&img=... 深链接与刷新恢复
     await applyUrlState();
   } catch (e) {

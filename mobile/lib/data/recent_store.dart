@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -66,10 +67,22 @@ class RecentStore {
 }
 
 class RecentNotifier extends AsyncNotifier<List<RecentEntry>> {
+  Timer? _saveTimer;
+
   @override
   Future<List<RecentEntry>> build() => ref.watch(recentStoreProvider).load();
 
   List<RecentEntry> get current => state.valueOrNull ?? const [];
+
+  /// 合并短时间内的多次记录：看图时每翻一页都会 record，
+  /// 原来每次都把最多 100 条记录整份写进 SharedPreferences，快速连翻会堆积很多次磁盘写。
+  void _scheduleSave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 900), () {
+      _saveTimer = null;
+      unawaited(ref.read(recentStoreProvider).save(current).catchError((_) {}));
+    });
+  }
 
   Future<void> record(RemoteImage image) async {
     final now = DateTime.now();
@@ -79,9 +92,7 @@ class RecentNotifier extends AsyncNotifier<List<RecentEntry>> {
       ...current.where((e) => e.key != key),
     ].take(RecentStore.maxEntries).toList();
     state = AsyncValue.data(next);
-    try {
-      await ref.read(recentStoreProvider).save(next);
-    } catch (_) {}
+    _scheduleSave();
   }
 
   Future<void> migrate(String from, String to, {String? rel}) async {
@@ -95,6 +106,8 @@ class RecentNotifier extends AsyncNotifier<List<RecentEntry>> {
       return e;
     }).toList();
     if (!changed) return;
+    _saveTimer?.cancel();
+    _saveTimer = null;
     state = AsyncValue.data(next);
     try {
       await ref.read(recentStoreProvider).save(next);
@@ -102,6 +115,8 @@ class RecentNotifier extends AsyncNotifier<List<RecentEntry>> {
   }
 
   Future<void> clear() async {
+    _saveTimer?.cancel();
+    _saveTimer = null;
     state = const AsyncValue.data(<RecentEntry>[]);
     try {
       await ref.read(recentStoreProvider).save(const []);

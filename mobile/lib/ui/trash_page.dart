@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/format.dart';
+import '../core/image_cache_manager.dart';
 import '../core/settings.dart';
 import '../data/manage_service.dart';
 import '../data/manifest.dart';
@@ -349,6 +350,7 @@ class _BatchCard extends StatelessWidget {
                       child: CachedNetworkImage(
                         imageUrl:
                             'https://raw.githubusercontent.com/${settings.owner}/${settings.repo}/${settings.branch}/${e.trashPath}',
+                        cacheManager: ltyImageCacheManager,
                         width: 60,
                         height: 46,
                         fit: BoxFit.cover,

@@ -1,5 +1,5 @@
 {
-  "_说明": "配置模板：复制为 config.json 后按需修改。config.json 已被 gitignore，避免把 accessToken 等本地配置提交进仓库；源码运行不复制也能启动（使用默认值并自动探测 git remote）。",
+  "_说明": "配置模板：复制为 config.json 后按需修改。config.json 已被 gitignore，避免把本地配置提交进仓库；源码运行不复制也能启动（使用默认值并自动探测 git remote）。",
   "port": 3210,
   "host": "127.0.0.1",
   "repoRoot": "..",
@@ -51,6 +51,5 @@
     "timeoutMs": 120000,
     "purgeCdn": true
   },
-  "linkFormat": "jsdelivr",
-  "accessToken": ""
+  "linkFormat": "jsdelivr"
 }

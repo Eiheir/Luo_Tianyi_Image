@@ -91,24 +91,10 @@ app.use((req, res, next) => {
   next();
 });
 
-/* ---------- 访问令牌鉴权（可选，config.accessToken 非空时启用） ----------
- * 启用场景：监听局域网地址 / 开放外部工具上传时。
- * 放行规则：Authorization: Bearer <token> 或 ?token=<token>（后者给浏览器下载/外部工具用）。
- * 健康检查放行，便于监控探活；比较使用恒定时间算法，避免时序侧信道。 */
-function tokenMatch(a, b) {
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
-}
-app.use('/api', (req, res, next) => {
-  if (!cfg.accessToken) return next();
-  if (req.path === '/health') return next();
-  const bearer = String(req.headers.authorization || '');
-  const token = bearer.startsWith('Bearer ') ? bearer.slice(7)
-    : (typeof req.query.token === 'string' ? req.query.token : '');
-  if (tokenMatch(token, cfg.accessToken)) return next();
-  fail(res, 401, '未授权：缺少或错误的访问令牌');
-});
+/* ---------- 访问控制说明 ----------
+ * 本工具定位为「只在本机给自己用」的管理界面，已移除访问令牌（accessToken）鉴权：
+ * 所有 /api 路由不再校验任何凭据，因此**只能监听本机回环地址**（默认 127.0.0.1）。
+ * 若把 host 改成局域网地址，任何设备都能访问并操作图库，启动时会打印告警。 */
 
 /** 内存态索引：启动时加载，上传/转换/删除时增量更新 */
 let index = null;
@@ -191,7 +177,7 @@ function requireSafePath(req, res) {
 
 app.get('/api/health', (req, res) => ok(res, { status: 'up', time: Date.now() }));
 
-// 前端所需配置（脱敏：不暴露服务器内部路径与令牌）
+// 前端所需配置（脱敏：不暴露服务器内部路径）
 app.get('/api/config', (req, res) => ok(res, {
   repo: cfg.repo,
   imageRoot: cfg.imageRoot,
@@ -208,7 +194,6 @@ app.get('/api/config', (req, res) => ok(res, {
   linkHosts: links.JSDELIVR_HOSTS,
   categories: classify.CATEGORIES,
   trashRetentionDays: Math.round(storage.TRASH_RETENTION_MS / 86400000),
-  authRequired: !!cfg.accessToken,          // 前端据此决定是否可能弹出令牌输入框
   externalUploadPath: '/api/external/upload' // 外部工具上传端点（PicGo 等）
 }));
 
@@ -2168,7 +2153,8 @@ app.get('/api/thumb', wrap(async (req, res) => {
   try {
     const buf = await storage.makeThumbnail(cfg, rel, width);
     res.set('Content-Type', 'image/webp');
-    res.set('Cache-Control', 'public, max-age=86400'); // 缓存键含 mtime，图片更新自动失效
+    // private：响应可能随身携带鉴权 Cookie，只允许本浏览器缓存，不允许中间代理共用
+    res.set('Cache-Control', 'private, max-age=86400'); // 缓存键含 mtime，图片更新自动失效
     res.send(buf);
   } catch (e) {
     fail(res, 404, `无法生成缩略图：${e.message}`);
@@ -2919,7 +2905,8 @@ app.post('/api/trash', wrap(async (req, res) => {
   const movedOk = result.moved.filter((m) => !m.error).length;
   const singleRel = movedOk === 1 && result.moved.length === 1 && !result.moved[0].error ? result.moved[0].rel : undefined;
   await history.record(cfg, 'trash', `移入回收站 ${movedOk} 张`, {
-    moved: movedOk, failed: result.moved.length - movedOk, rel: singleRel
+    moved: movedOk, failed: result.moved.length - movedOk, rel: singleRel,
+    batchId: result.batchId // 记录批次号，历史面板才能凭它整批恢复
   });
   ok(res, result);
 }));
@@ -3090,7 +3077,8 @@ app.post('/api/duplicates/keep-original-all', wrap(async (req, res) => {
   const movedOk = result.moved.filter((m) => !m.error).length;
   const failedN = result.moved.length - movedOk;
   await history.record(cfg, 'trash', `一键保留原图：${results.length} 组，移入回收站 ${movedOk} 张`, {
-    groups: results.length, moved: movedOk, failed: failedN
+    groups: results.length, moved: movedOk, failed: failedN,
+    batchId: result.batchId // 所有组合并成同一批次，便于一次撤销
   });
   ok(res, {
     groups: results,
@@ -3113,7 +3101,8 @@ app.get('/api/trash/thumb', wrap(async (req, res) => {
   try {
     const buf = await storage.makeTrashThumbnail(cfg, batchId, flat, 264);
     res.set('Content-Type', 'image/webp');
-    res.set('Cache-Control', 'public, max-age=86400');
+    // 同上：带鉴权 Cookie 的响应只允许本浏览器缓存
+    res.set('Cache-Control', 'private, max-age=86400');
     res.send(buf);
   } catch (e) {
     fail(res, 404, `无法生成缩略图：${e.message}`);
@@ -3143,11 +3132,15 @@ app.post('/api/trash/restore', wrap(async (req, res) => {
 app.post('/api/trash/restore-batch', wrap(async (req, res) => {
   const { batchId } = req.body || {};
   if (!batchId || !/^[\w-]+$/.test(batchId)) return fail(res, 400, '非法批次标识');
+  // undoOf：被撤销那条历史记录的时间戳，用于在历史面板里标记「已撤销」
+  const undoOf = Number(req.body && req.body.undoOf) || 0;
   const result = await storage.restoreBatch(cfg, batchId);
   const scan = await dedup.scanLibrary(cfg, { deep: false });
   index.items = scan.items;
-  const restoredN = Array.isArray(result.restored) ? result.restored.filter((r) => !r.error).length : 0;
-  await history.record(cfg, 'restore', `整批恢复回收站批次（${restoredN} 张）`);
+  // 注意：restoreBatch 返回的是 { batchId, results }，
+  // 旧代码误读 result.restored，导致历史摘要里的“恢复 N 张”永远是 0
+  const restoredN = Array.isArray(result.results) ? result.results.filter((r) => !r.error).length : 0;
+  await history.record(cfg, 'restore', `整批恢复回收站批次（${restoredN} 张）`, undoOf ? { undoOf } : null);
   ok(res, result);
 }));
 
@@ -3166,6 +3159,16 @@ app.post('/api/trash/purge', wrap(async (req, res) => {
 }));
 
 /* ---------- 图库整理：移动分类 / 编号规整 / 主题改名 ---------- */
+
+/**
+ * 把 organize 返回的 [旧路径, 新路径] 映射，转成撤销接口要的「新路径 → 旧路径」对。
+ * 只有把回滚数据写进操作历史，历史面板里的「撤销」在关掉页面/重启之后才依然可用。
+ */
+function toUndoPairs(mapping) {
+  return (Array.isArray(mapping) ? mapping : [])
+    .map((p) => ({ from: p && p[1], to: p && p[0] }))
+    .filter((p) => p.from && p.to && p.from !== p.to);
+}
 
 // 移动文件到其他分类（目标内按最大编号续排；批次内任一失败则全部回滚）
 app.post('/api/move', wrap(async (req, res) => {
@@ -3186,8 +3189,11 @@ app.post('/api/move', wrap(async (req, res) => {
   if (movedCount > 0) {
     await dedup.saveIndex(cfg, index);
     await dedup.pruneIgnorePairs(cfg, index); // 路径已变，清理含失效路径的忽略对
+    // pairs 存「新路径 → 旧路径」，供历史面板事后撤销
+    const undoPairs = results.filter((r) => r.ok && r.newRel).map((r) => ({ from: r.newRel, to: r.rel }));
     await history.record(cfg, 'move',
-      `移动 ${movedCount} 张到 ${category}${theme ? ' · ' + theme : ''}`, { category, theme, moved: movedCount });
+      `移动 ${movedCount} 张到 ${category}${theme ? ' · ' + theme : ''}`,
+      { category, theme, moved: movedCount, pairs: undoPairs });
   }
   ok(res, { results, movedCount });
 }));
@@ -3209,7 +3215,8 @@ app.post('/api/renumber', wrap(async (req, res) => {
     await dedup.saveIndex(cfg, index);
     await dedup.pruneIgnorePairs(cfg, index); // 编号已变，清理含失效路径的忽略对
     await history.record(cfg, 'renumber',
-      `编号规整 ${norm}：填补 ${result.filled} 个空位，重命名 ${result.renumbered} 张（保持 ${result.alreadyInPlace} 张不变）`);
+      `编号规整 ${norm}：填补 ${result.filled} 个空位，重命名 ${result.renumbered} 张（保持 ${result.alreadyInPlace} 张不变）`,
+      { pairs: toUndoPairs(result.mapping) });
   }
   ok(res, result);
 }));
@@ -3233,7 +3240,8 @@ app.post('/api/reorder', wrap(async (req, res) => {
     await dedup.saveIndex(cfg, index);
     await dedup.pruneIgnorePairs(cfg, index); // 旧路径已变，清理失效的忽略记录
     await history.record(cfg, 'reorder',
-      `手动排序 ${norm}：重命名 ${result.renumbered} 张（共 ${result.total} 张，${result.unchanged} 张保持原名）`);
+      `手动排序 ${norm}：重命名 ${result.renumbered} 张（共 ${result.total} 张，${result.unchanged} 张保持原名）`,
+      { pairs: toUndoPairs(result.mapping) });
   }
   ok(res, result);
 }));
@@ -3257,6 +3265,9 @@ app.post('/api/rename-theme', wrap(async (req, res) => {
 app.post('/api/undo/rename', wrap(async (req, res) => {
   const raw = req.body && req.body.pairs;
   if (!Array.isArray(raw) || raw.length === 0) return fail(res, 400, '缺少撤销映射');
+  // undoOf：被撤销那条历史记录的时间戳。写进本次撤销记录里，
+  // 历史面板据此把原记录标成「已撤销」并收起撤销按钮。
+  const undoOf = Number(req.body && req.body.undoOf) || 0;
   if (raw.length > 2000) return fail(res, 400, '一次最多撤销 2000 个文件');
 
   const pairs = [];
@@ -3325,7 +3336,7 @@ app.post('/api/undo/rename', wrap(async (req, res) => {
   index.items = scan.items;
   await dedup.saveIndex(cfg, index);
   await dedup.pruneIgnorePairs(cfg, index);
-  await history.record(cfg, 'undo', `撤销重命名/移动 ${pairs.length} 张`);
+  await history.record(cfg, 'undo', `撤销重命名/移动 ${pairs.length} 张`, undoOf ? { undoOf } : null);
   ok(res, { restored: pairs.length });
 }));
 
@@ -3412,14 +3423,88 @@ app.get('/api/history', wrap(async (req, res) => {
 /* ---------- 静态资源（Web 界面） ---------- */
 
 // 静态资源固定取自快照内/源码内的 public 目录（ASSET_ROOT），与可写数据根无关。
-// 显式禁用一切缓存（no-store）：本管理器为本地单机工具，静态资源无缓存收益，
-// 若依赖浏览器默认的启发式缓存，会导致「前端文件已更新、界面仍跑旧脚本」的排查困扰
-// （典型表现：功能改完点击无反应，但服务端接口实测正常）。
-app.use(express.static(path.join(ASSET_ROOT, 'public'), {
-  etag: false,
-  lastModified: false,
+//
+// 缓存策略说明（为什么从 no-store 改成「协商缓存」）：
+//  - 旧策略 no-store 会导致每次刷新都把约 560KB 的 HTML/JS/CSS 完整重传一遍；
+//    服务端是单线程的，还要同时响应缩略图请求，首屏因此被拖慢。
+//  - 新策略 Cache-Control: no-cache + ETag/Last-Modified：浏览器每次仍会向服务端确认，
+//    文件一旦改动立刻生效（不会出现「功能改完点击没反应、界面还跑旧脚本」的老问题），
+//    但内容没变时服务端只回 304，不再重复传正文。
+//  - 同时用 Node 自带的 zlib 对文本资源做 gzip 预压缩，不引入任何第三方依赖，避免改动 exe 体积。
+const zlib = require('zlib');
+const PUBLIC_DIR = path.join(ASSET_ROOT, 'public');
+// 需要 gzip 的扩展名：图片/字体本身已是压缩格式，再压缩只是白烧 CPU，故不列入
+const GZIP_EXT = new Set(['.html', '.css', '.js', '.json', '.svg', '.txt', '.map']);
+// 超过该大小的单个文本资源不再预压缩，防止压缩结果长期常驻内存（当前前端文件都远小于 2MB）
+const GZIP_MAX_BYTES = 2 * 1024 * 1024;
+// 压缩结果缓存：key = 文件绝对路径，value = { mtimeMs, size, buf, etag }
+// 文件被改动后 mtime/size 变化，下次请求会自动重建对应条目
+const gzipCache = new Map();
+
+// 在 express.static 之前拦截：仅处理「客户端声明支持 gzip 的 GET/HEAD 文本资源」
+// 其余情况一律 next()，交回 express.static 按原样返回，保证行为不变
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  // 接口请求直接放行：否则每个 API 请求都要多做一次无意义的文件 stat
+  if (req.path.startsWith('/api/')) return next();
+  if (!/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) return next();
+
+  // '/' 等价于 /index.html（与 express.static 的 index 默认行为保持一致）
+  let relPath;
+  try {
+    relPath = req.path === '/' ? 'index.html' : decodeURIComponent(req.path.replace(/^\/+/, ''));
+  } catch (e) {
+    return next(); // 非法 URL 转义：交回后续中间件按原逻辑处理
+  }
+  const file = path.resolve(PUBLIC_DIR, relPath);
+  // 目录穿越防护：解析后的绝对路径必须仍在 public 目录内
+  if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) return next();
+  if (!GZIP_EXT.has(path.extname(file).toLowerCase())) return next();
+
+  fsp.stat(file).then((st) => {
+    // 目录、超大文件不压缩，交回 static（同样触发不到这里时也不会破坏兜底路由）
+    if (!st.isFile() || st.size > GZIP_MAX_BYTES) return next();
+
+    // 缓存命中条件：文件修改时间与体积都没变
+    let entry = gzipCache.get(file);
+    if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+      const raw = fs.readFileSync(file);
+      // level 6 是速度与压缩比的常用折中；该压缩只在文件首次加载或改动后执行一次
+      const buf = zlib.gzipSync(raw, { level: 6 });
+      // ETag 用「体积 + 修改时间」组成弱校验标识：内容一改，ETag 必然变化，协商缓存随即失效
+      const etag = `W/"${st.size.toString(16)}-${Math.round(st.mtimeMs).toString(16)}-gz"`;
+      entry = { mtimeMs: st.mtimeMs, size: st.size, buf, etag };
+      gzipCache.set(file, entry);
+    }
+
+    // 公共响应头：类型沿用 express 的扩展名映射，内容编码声明 gzip
+    res.type(path.extname(file));
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding'); // 同一 URL 可能返回压缩/未压缩两种内容，缓存需按编码区分
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('Last-Modified', st.mtime.toUTCString());
+
+    // 协商命中：内容未变，只回 304（不传正文，也不该带 Content-Length）
+    if (req.headers['if-none-match'] === entry.etag) {
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
+
+    res.setHeader('Content-Length', entry.buf.length);
+    res.statusCode = 200;
+    if (req.method === 'HEAD') return res.end();
+    res.end(entry.buf);
+  }).catch(() => next()); // 文件不存在等异常：交回后续中间件（含单页兜底）处理
+});
+
+app.use(express.static(PUBLIC_DIR, {
+  etag: true,          // 恢复 ETag，浏览器重复请求时可回 304
+  lastModified: true,  // 提供修改时间，配合 ETag 做协商
   cacheControl: true,
-  setHeaders: (res) => res.setHeader('Cache-Control', 'no-store')
+  // no-cache 而非 no-store：允许缓存但每次必须校验，改动即时生效
+  setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache')
 }));
 // 单页应用兜底：未匹配路径回到首页
 app.get(/^\/(?!api\/).*/, (req, res) => {
@@ -3475,16 +3560,11 @@ app.get(/^\/(?!api\/).*/, (req, res) => {
   console.log('  智能图床管理器已启动（独立模块，未改动原有图床）');
   console.log(`  管理界面：${url}`);
   console.log(`  图库目录：${cfg._paths.imageRoot}`);
-  // 安全提示：非回环监听时必须配合访问令牌，否则等同于把图库管理权交给整个局域网
+  // 安全提示：本工具已移除访问令牌鉴权，没有任何访问控制，
+  // 因此非回环监听等同于把图库管理权限交给整个局域网，仅能用于本机自用。
   if (!['127.0.0.1', 'localhost', '::1'].includes(cfg.host)) {
-    if (cfg.accessToken) {
-      console.log('  访问令牌：已启用（局域网访问需凭令牌）');
-    } else {
-      console.warn(`  [安全告警] 监听地址为 ${cfg.host}（非本机回环）且未配置 accessToken！`);
-      console.warn('  [安全告警] 局域网内任何设备都可上传/删除你的图库，请立即在 config.json 设置 accessToken');
-    }
-  } else if (cfg.accessToken) {
-    console.log('  访问令牌：已启用');
+    console.warn(`  [安全提示] 监听地址为 ${cfg.host}（非本机回环），本工具没有任何访问控制，`);
+    console.warn('  [安全提示] 局域网内任何设备都能上传/删除图库，建议把 host 改回 127.0.0.1');
   }
   console.log('  按 Ctrl+C 停止服务');
   console.log('──────────────────────────────────────────────');

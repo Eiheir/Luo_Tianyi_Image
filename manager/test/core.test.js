@@ -936,11 +936,10 @@ test('settings：publicView 只含白名单字段', () => {
     dedup: { hammingThreshold: 5, cropThreshold: 5, onExactDuplicate: 'skip' },
     linkFormat: 'jsdelivr',
     git: { purgeCdn: false },
-    accessToken: '',
     _paths: { secret: 'x' }
   });
   assert.deepStrictEqual(Object.keys(view).sort(),
-    ['accessToken', 'dedup.hammingThreshold', 'dedup.cropThreshold', 'dedup.onExactDuplicate',
+    ['dedup.hammingThreshold', 'dedup.cropThreshold', 'dedup.onExactDuplicate',
      'git.purgeCdn', 'linkFormat', 'upload.maxBatchFiles', 'upload.maxFileMB', 'upload.quality'].sort());
 });
 
@@ -955,11 +954,6 @@ test('settings：SETTABLE 校验函数拒绝越界值', () => {
   // 局部裁切阈值：与整图阈值同范围
   assert.strictEqual(settings.SETTABLE['dedup.cropThreshold'](5), 5);
   assert.strictEqual(settings.SETTABLE['dedup.cropThreshold'](21), null);
-  // 访问令牌：任意字符串（含空串=关闭鉴权）；超长拒绝
-  assert.strictEqual(settings.SETTABLE['accessToken']('abc-123'), 'abc-123');
-  assert.strictEqual(settings.SETTABLE['accessToken'](''), '');
-  assert.strictEqual(settings.SETTABLE['accessToken']('x'.repeat(200)), null);
-  assert.strictEqual(settings.SETTABLE['accessToken'](123), null);
 });
 
 // ---------------- 8. 链接导出：html / bbcode ----------------

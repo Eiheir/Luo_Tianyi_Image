@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/format.dart';
+import '../core/image_cache_manager.dart';
 import '../core/paths.dart';
 import '../core/settings.dart';
 import '../data/arrange_service.dart';
@@ -751,6 +752,7 @@ class _ArrangePageState extends ConsumerState<ArrangePage> {
                                   borderRadius: BorderRadius.circular(6),
                                   child: CachedNetworkImage(
                                     imageUrl: thumb,
+                                    cacheManager: ltyImageCacheManager,
                                     width: 46,
                                     height: 46,
                                     fit: BoxFit.cover,
