@@ -24,6 +24,9 @@
       "node24-win-x64"
     ],
     "outputPath": "dist",
+    "scripts": [
+      "core/dedup-worker.js"
+    ],
     "assets": [
       "public/**/*",
       "config.example.json",

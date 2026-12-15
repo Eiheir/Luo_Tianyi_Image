@@ -1194,6 +1194,10 @@
   /* ---------------- 作者 / 出处标注 ---------------- */
   const META_KEYS = ['author', 'authorUrl', 'source', 'platform', 'license', 'title', 'description', 'note'];
   let metaRows = [];
+  let metaHistoryRel = '';
+  let metaHistoryMd5 = '';
+  let metaAuthorIndex = null;
+  let metaAssist = null;
 
   function metaRowOf(rel) {
     return state.libAll.find((r) => r.rel === rel)
@@ -1258,23 +1262,178 @@
     box.innerHTML = bits.map((t) => `<div>${t}</div>`).join('');
   }
 
+  /* ---------------- 画师词库 / 快捷套用 ---------------- */
+
+  function rebuildMetaIndex() {
+    if (!window.MetaFill) return;
+    metaAuthorIndex = MetaFill.buildAuthorIndex(state.libAll);
+    if (metaAssist) metaAssist.refresh(metaAuthorIndex);
+  }
+
+  /** 作者已在词库里时，把空白的主页 / 平台补进表单（不自动保存） */
+  function fillMetaFromDictionary(list, single) {
+    if (!window.MetaFill || !metaAuthorIndex) return false;
+    const author = String(single ? (list[0].author || '') : commonMetaValue(list, 'author')).trim();
+    if (!author) return false;
+    const entry = metaAuthorIndex.get(author);
+    if (!entry) return false;
+    let filled = false;
+    if (!$('metaAuthorUrl').value.trim() && entry.authorUrl) {
+      $('metaAuthorUrl').value = entry.authorUrl;
+      filled = true;
+    }
+    if (!$('metaPlatform').value.trim() && entry.platform) {
+      $('metaPlatform').value = entry.platform;
+      filled = true;
+    }
+    return filled;
+  }
+
+  function metaSourceRows(row) {
+    if (!row || !row.sourceUrl) return [];
+    return state.libAll.filter((r) => r.sourceUrl && r.sourceUrl === row.sourceUrl);
+  }
+
+  function metaDirRows(row) {
+    if (!row || !window.MetaFill) return [];
+    const dir = MetaFill.dirname(row.rel);
+    return state.libAll.filter((r) => MetaFill.dirname(r.rel) === dir);
+  }
+
+  function metaAuthorRows(author) {
+    const name = String(author || '').trim().toLowerCase();
+    if (!name) return [];
+    return state.libAll.filter((r) => String(r.author || '').trim().toLowerCase() === name);
+  }
+
+  function metaQuickButton(action, text, title) {
+    return `<button class="btn small ghost" type="button" data-meta-quick="${action}"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</button>`;
+  }
+
+  function renderMetaQuick() {
+    const box = $('metaQuick');
+    if (!box) return;
+    const row = metaRows.length === 1 ? metaRows[0] : null;
+    if (!row) { box.hidden = true; box.innerHTML = ''; return; }
+    const buttons = [];
+
+    const needsFill = (r) => ['author', 'authorUrl', 'platform'].some((key) => !String(r[key] || '').trim());
+    const sourceCount = metaSourceRows(row).filter((r) => r.rel !== row.rel && needsFill(r)).length;
+    if (sourceCount) {
+      buttons.push(metaQuickButton('source', `同来源 ${sourceCount} 张`, '把当前作者 / 主页 / 平台套用到 sourceUrl 相同的图片（只填空白）'));
+    }
+    if (window.MetaFill && MetaFill.isThemeDir(row.rel)) {
+      const dirCount = metaDirRows(row).filter((r) => r.rel !== row.rel && needsFill(r)).length;
+      if (dirCount) {
+        buttons.push(metaQuickButton('dir', `本目录 ${dirCount} 张`, '把当前作者 / 主页 / 平台套用到同主题目录（只填空白）'));
+      }
+    }
+    const author = $('metaAuthor').value.trim();
+    const authorCount = metaAuthorRows(author).length;
+    if (author && authorCount > 1 && ($('metaAuthorUrl').value.trim() || $('metaPlatform').value.trim())) {
+      buttons.push(metaQuickButton('sync', `同步主页/平台 ${authorCount} 张`, `把「${author}」名下的主页 / 平台统一改成当前值（会覆盖已有值）`));
+    }
+
+    if (!buttons.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `<span class="quick-label">快捷</span>${buttons.join('')}`;
+  }
+
+  function metaPatchDetail(patch) {
+    const labels = { author: '作者', authorUrl: '作者主页', platform: '平台' };
+    return Object.entries(patch).map(([key, value]) => `${labels[key] || key}：${value}`).join(' · ');
+  }
+
+  async function applyMetaQuick(kind) {
+    const row = metaRows.length === 1 ? metaRows[0] : null;
+    if (!row) return;
+    let targets = [];
+    let patch = {};
+    let onlyEmpty = true;
+    let title = '';
+    let detail = '';
+
+    if (kind === 'sync') {
+      const author = $('metaAuthor').value.trim();
+      if (!author) return metaMsg('请先填写作者', true);
+      targets = metaAuthorRows(author);
+      if (targets.length < 2) return metaMsg('该作者名下没有其他图片', true);
+      for (const key of ['authorUrl', 'platform']) {
+        const value = metaInputOf(key).value.trim();
+        if (value) patch[key] = value;
+      }
+      if (!Object.keys(patch).length) return metaMsg('请先填写作者主页或平台', true);
+      onlyEmpty = false;
+      title = `同步「${author}」的主页 / 平台`;
+      detail = metaPatchDetail(patch);
+    } else {
+      targets = (kind === 'source' ? metaSourceRows(row) : metaDirRows(row))
+        .filter((r) => r.rel !== row.rel)
+        .filter((r) => ['author', 'authorUrl', 'platform'].some((key) => !String(r[key] || '').trim()));
+      for (const key of ['author', 'authorUrl', 'platform']) {
+        const value = metaInputOf(key).value.trim();
+        if (value) patch[key] = value;
+      }
+      if (!Object.keys(patch).length) return metaMsg('请先填写作者 / 主页 / 平台', true);
+      title = kind === 'source' ? '套用到同来源' : '套用到本目录';
+      detail = metaPatchDetail(patch);
+    }
+
+    if (!targets.length) return metaMsg('没有需要处理的图片', true);
+    const ok = await confirmDialog({
+      title,
+      message: `将应用到 ${targets.length} 张图片${onlyEmpty ? '（只填充空白字段）' : '（会覆盖已有值）'}。`,
+      detail,
+      okText: onlyEmpty ? '套用' : '覆盖同步',
+      danger: !onlyEmpty
+    });
+    if (!ok) return;
+
+    try {
+      const r = await api('/api/meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: targets.map((t) => t.rel), patch, onlyEmpty })
+      });
+      mergeMetaItems(r.items);
+      rebuildMetaIndex();
+      applyFilters();
+      renderMetaQuick();
+      if (!$('lightbox').hidden) renderLightbox();
+      toast(`已更新 ${r.updated} 张${r.skipped ? `（${r.skipped} 张无需修改）` : ''}`, 'ok');
+    } catch (e) {
+      metaMsg(`操作失败：${e.message}`, true);
+    }
+  }
+
   function openMetaPanel(rows, scope) {
     const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.rel);
     if (!list.length) return toast('没有可标注的图片', 'warn');
     metaRows = list;
     const single = list.length === 1;
+    metaHistoryRel = single ? list[0].rel : '';
+    metaHistoryMd5 = single ? (list[0].md5 || '') : '';
+    if ($('btnMetaHistory')) $('btnMetaHistory').hidden = !single;
     $('metaScope').textContent = scope || (single ? '单张' : `批量 ${list.length} 张`);
     $('metaCoverage').textContent = metaCoverageText();
     for (const key of META_KEYS) {
       const input = metaInputOf(key);
       if (input) input.value = single ? (list[0][key] || '') : commonMetaValue(list, key);
     }
+    rebuildMetaIndex();
+    fillMetaFromDictionary(list, single);
+    if (metaAssist) metaAssist.sync();
     $('metaOnlyEmpty').checked = true;
     const onlyEmptyRow = document.querySelector('.meta-only-empty');
     if (onlyEmptyRow) onlyEmptyRow.hidden = single;
     $('metaMsg').hidden = true;
     renderMetaTarget();
     renderMetaProvenance();
+    renderMetaQuick();
     openModal('metaPanel');
   }
 
@@ -1284,6 +1443,115 @@
     box.hidden = !text;
     box.className = `form-msg${isError ? ' err' : ''}`;
     box.textContent = text || '';
+  }
+
+  /* ---------------- 标注历史 ---------------- */
+  const HISTORY_FIELDS = ['author', 'authorUrl', 'source', 'sourceUrl', 'platform', 'license', 'title', 'description', 'note', 'tags', 'alt'];
+  const HISTORY_LABELS = {
+    author: '作者', authorUrl: '作者主页', source: '来源', sourceUrl: '来源链接',
+    platform: '平台', license: '许可', title: '标题', description: '描述',
+    note: '备注', tags: '标签', alt: 'Alt'
+  };
+  const HISTORY_OP_LABELS = {
+    set: '保存标注', copy: '旋转/转换迁移', remove: '删除标注', merge: '去重合并',
+    'tag-rename': '标签重命名', restore: '恢复历史', clear: '清空标注'
+  };
+
+  function historyValue(v) {
+    if (v == null) return '（空）';
+    if (Array.isArray(v)) return v.length ? v.join('、') : '（空）';
+    return String(v);
+  }
+
+  function renderMetaHistory(r) {
+    const items = r.items || [];
+    $('metaHistoryMeta').textContent = `${r.rel || r.md5.slice(0, 8)} · ${items.length} 条记录`;
+    if (!items.length) {
+      $('metaHistoryList').innerHTML = '<div class="meta-history-empty">还没有修改记录</div>';
+      return;
+    }
+    $('metaHistoryList').innerHTML = items.map((rec) => {
+      const before = rec.before || null;
+      const after = rec.after || null;
+      const bits = [];
+      if (!before) bits.push('新建标注');
+      else if (!after) bits.push('删除标注');
+      else {
+        for (const field of HISTORY_FIELDS) {
+          if (JSON.stringify(before[field]) === JSON.stringify(after[field])) continue;
+          bits.push(`<div><b>${HISTORY_LABELS[field] || field}</b>：${escapeHtml(historyValue(before[field]))} → ${escapeHtml(historyValue(after[field]))}</div>`);
+        }
+      }
+      const when = rec.ts ? new Date(rec.ts).toLocaleString('zh-CN', { hour12: false }) : '';
+      const source = rec.source ? ` · ${escapeHtml(rec.source)}` : '';
+      const actions = [];
+      if (after) actions.push(`<button class="btn small ghost" type="button" data-history-restore="${escapeHtml(rec.id)}" data-history-side="after">恢复到此版本</button>`);
+      if (before) actions.push(`<button class="btn small ghost" type="button" data-history-restore="${escapeHtml(rec.id)}" data-history-side="before">${after ? '改回修改前' : '恢复被删除的标注'}</button>`);
+      return `<div class="meta-history-row">
+        <div class="meta-history-head">
+          <span class="meta-history-op">${HISTORY_OP_LABELS[rec.op] || rec.op || '修改'}</span>
+          <span class="meta-history-time">${escapeHtml(when)}${source}</span>
+        </div>
+        ${bits.length ? `<div class="meta-history-diff">${bits.join('')}</div>` : '<div class="meta-history-diff">仅路径/时间变化</div>'}
+        <div class="meta-history-actions">${actions.join('')}</div>
+      </div>`;
+    }).join('');
+  }
+
+  async function openMetaHistory(rel, md5, opts = {}) {
+    metaHistoryRel = rel || '';
+    metaHistoryMd5 = md5 || '';
+    $('metaHistoryMeta').textContent = '读取中…';
+    $('metaHistoryList').innerHTML = '<div class="meta-history-empty">正在读取历史…</div>';
+    if (!opts.keepOpen) openModal('metaHistoryPanel');
+    try {
+      const params = new URLSearchParams();
+      if (metaHistoryRel) params.set('rel', metaHistoryRel);
+      if (metaHistoryMd5) params.set('md5', metaHistoryMd5);
+      const r = await api('/api/meta/history?' + params.toString());
+      metaHistoryRel = r.rel || metaHistoryRel;
+      metaHistoryMd5 = r.md5 || metaHistoryMd5;
+      renderMetaHistory(r);
+    } catch (e) {
+      $('metaHistoryMeta').textContent = '';
+      $('metaHistoryList').innerHTML = `<div class="meta-history-empty">读取失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  if ($('btnMetaHistory')) {
+    $('btnMetaHistory').addEventListener('click', () => {
+      if (metaHistoryRel || metaHistoryMd5) openMetaHistory(metaHistoryRel, metaHistoryMd5);
+    });
+  }
+  if ($('metaHistoryList')) {
+    $('metaHistoryList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-history-restore]');
+      if (!btn) return;
+      btn.disabled = true;
+      try {
+        const r = await api('/api/meta/history/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rel: metaHistoryRel, md5: metaHistoryMd5,
+            id: btn.dataset.historyRestore, side: btn.dataset.historySide
+          })
+        });
+        toast('已恢复标注历史', 'ok');
+        await refreshLibrary();
+        const nextRel = r.rel || metaHistoryRel;
+        const row = nextRel ? state.libAll.find((x) => x.rel === nextRel) : null;
+        if (row && !$('metaPanel').hidden) {
+          closeModal('metaHistoryPanel');
+          openMetaPanel([row], '当前图片');
+        } else {
+          openMetaHistory(nextRel, r.md5, { keepOpen: true });
+        }
+      } catch (err) {
+        toast(`恢复失败：${err.message}`, 'err');
+        btn.disabled = false;
+      }
+    });
   }
 
   function mergeMetaItems(items) {
@@ -1325,6 +1593,7 @@
         })
       });
       mergeMetaItems(r.items);
+      rebuildMetaIndex();
       applyFilters();
       if (!$('lightbox').hidden) renderLightbox();
       closeModal('metaPanel', true);
@@ -1402,6 +1671,27 @@
         r.unmatched ? 'warn' : 'ok'
       );
     } catch (e) { toast(`导入失败：${e.message}`, 'err'); }
+  }
+
+  if (window.MetaFill && $('metaAuthor')) {
+    metaAuthorIndex = MetaFill.buildAuthorIndex(state.libAll);
+    metaAssist = MetaFill.attachAuthorAssist({
+      authorInput: $('metaAuthor'),
+      authorUrlInput: $('metaAuthorUrl'),
+      platformInput: $('metaPlatform'),
+      hintEl: $('metaAuthorHint'),
+      getIndex: () => metaAuthorIndex
+    });
+    MetaFill.attachPlatformInference($('metaSource'), $('metaPlatform'));
+  }
+  if ($('metaQuick')) {
+    $('metaQuick').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-meta-quick]');
+      if (btn) applyMetaQuick(btn.dataset.metaQuick);
+    });
+  }
+  for (const id of ['metaAuthor', 'metaAuthorUrl', 'metaPlatform']) {
+    if ($(id)) $(id).addEventListener('input', () => renderMetaQuick());
   }
 
   if ($('btnMeta')) {

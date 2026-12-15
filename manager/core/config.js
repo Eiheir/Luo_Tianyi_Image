@@ -58,7 +58,8 @@ const DEFAULTS = {
     hammingThreshold: 5,
     cropThreshold: 5,
     onExactDuplicate: 'skip',
-    keepPriority: ['heng', 'avatar', 'shu']
+    keepPriority: ['heng', 'avatar', 'shu'],
+    scanConcurrency: 0 // 查重并行 worker 数；0 = 自动（按 CPU 核数，最多 8）
   },
   upload: { maxBatchFiles: 200, maxFileMB: 60, quality: 100 },
   git: { enabled: true, timeoutMs: 120000, purgeCdn: false },
@@ -149,6 +150,7 @@ function loadConfig() {
     localDir: path.join(DATA_ROOT, '.local'),    // 本地标注等非缓存数据（已 gitignore）
     metaFile: path.join(DATA_ROOT, '.local', 'metadata.json'), // 作者/出处标注
     ignoreFile: path.join(cacheDir, 'dedup-ignore.json'), // 查重手动忽略对（"疑似相似"但用户不想归组的图片对）
+    dedupPairsFile: path.join(cacheDir, 'dedup-pairs.json'), // 查重正样本矩阵缓存（增量扫描复用）
     logDir: path.join(cacheDir, 'logs'),       // 错误日志
     trashDir: path.join(DATA_ROOT, '.trash')   // 回收站（软删除，可恢复）
   };

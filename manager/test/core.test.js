@@ -19,6 +19,7 @@ const path = require('path');
 const { safeJoinImage, DEFAULTS } = require('../core/config');
 const classify = require('../core/classify');
 const links = require('../core/links');
+const MetaFill = require('../public/meta-fill.js');
 
 /** 构造一份最小可用配置：字段与 DEFAULTS 保持一致，只取被测函数用到的部分 */
 function makeCfg() {
@@ -2056,4 +2057,172 @@ test('裁切方向：NCC 滑窗能指出被截取的图', async () => {
   assert.strictEqual(keep.keepRel, aItem.rel, '完整横图应保留');
   assert.deepStrictEqual(keep.cropRels, [bItem.rel], '局部竖图应被去除');
   assert.strictEqual(keep.via, 'ncc');
+});
+
+/* ---------------- 并行 / 增量查重 ---------------- */
+
+/** 归一化分组结果，方便直接比较同步 / 并行 / 增量三种路径 */
+function normGroups(g) {
+  return JSON.stringify({
+    exact: g.exactGroups.map((x) => x.slice().sort()).sort(),
+    similar: g.similarGroups.map((x) => x.slice().sort()).sort()
+  });
+}
+
+/** 24 张图、每 4 张一组的 dHash 索引（组间差异极大，组内距离 ≤3） */
+function makeDhashIndex(extra = {}) {
+  const items = {};
+  for (let i = 0; i < 24; i += 1) {
+    const group = Math.floor(i / 4);
+    const value = (group + 1) * 0x10000 + (i % 4);
+    items[`img${String(i).padStart(2, '0')}.jpg`] = { dhash: value.toString(16).padStart(16, '0') };
+  }
+  return { items: { ...items, ...extra } };
+}
+
+test('并行查重：强制 worker 路径的结果与同步实现一致', async () => {
+  const cfg = makeCfg();
+  const index = makeDhashIndex();
+  const sync = dedup.findDuplicateGroups(index, 3, new Set(), { cfg, cropThreshold: 5 });
+  const parallel = await dedup.findDuplicateGroupsAsync(index, 3, new Set(), {
+    cfg, cropThreshold: 5, concurrency: 2, inlineLimit: 0, useCache: false
+  });
+  assert.strictEqual(normGroups(parallel), normGroups(sync));
+  assert.ok(parallel.similarGroups.length > 0);
+});
+
+test('增量查重：新增 / 删除 / 内容变更后与全量重算一致', async () => {
+  const cfg = makeCfg();
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'lti-dedup-inc-'));
+  const cacheFile = path.join(root, 'dedup-pairs.json');
+  const opts = { cfg, cropThreshold: 5, cacheFile, concurrency: 2 };
+  const baseline = () => dedup.findDuplicateGroups({ items: { ...index.items } }, 3, new Set(), { cfg, cropThreshold: 5 });
+  let index = makeDhashIndex();
+
+  try {
+    // 1) 首次全量（走 worker），并与同步结果一致
+    let res = await dedup.findDuplicateGroupsAsync({ items: { ...index.items } }, 3, new Set(), opts);
+    assert.strictEqual(normGroups(res), normGroups(baseline()));
+
+    // 2) 新增一张 a0 的完全相同 dHash：增量只算新对，结果仍与全量一致
+    const a0 = index.items['img00.jpg'].dhash;
+    let items = { ...index.items, 'img-new.jpg': { dhash: a0 } };
+    res = await dedup.findDuplicateGroupsAsync({ items }, 3, new Set(), opts);
+    assert.strictEqual(normGroups(res), normGroups(dedup.findDuplicateGroups({ items }, 3, new Set(), { cfg, cropThreshold: 5 })));
+
+    // 3) 删除组内一张：旧矩阵仍可复用，结果一致
+    items = { ...items };
+    delete items['img00.jpg'];
+    res = await dedup.findDuplicateGroupsAsync({ items }, 3, new Set(), opts);
+    assert.strictEqual(normGroups(res), normGroups(dedup.findDuplicateGroups({ items }, 3, new Set(), { cfg, cropThreshold: 5 })));
+
+    // 4) 内容变更（dHash 改变）→ 缓存失效、回退全量，结果一致
+    items = { ...items, 'img01.jpg': { dhash: 'ffffffffffffffff' } };
+    res = await dedup.findDuplicateGroupsAsync({ items }, 3, new Set(), opts);
+    assert.strictEqual(normGroups(res), normGroups(dedup.findDuplicateGroups({ items }, 3, new Set(), { cfg, cropThreshold: 5 })));
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+/* ---------------- 作者词库 / 同来源 / 平台识别 ---------------- */
+
+test('MetaFill：画师词库按次数排序，忽略空作者，带出多数主页与平台', () => {
+  const index = MetaFill.buildAuthorIndex([
+    { rel: 'a/1.jpg', author: ' 玖Meow ', authorUrl: 'https://space.bilibili.com/1', platform: 'Bilibili' },
+    { rel: 'a/2.jpg', author: '玖Meow', authorUrl: 'https://space.bilibili.com/1', platform: 'Bilibili' },
+    { rel: 'a/3.jpg', author: '玖Meow', authorUrl: 'https://example.com/x', platform: '' },
+    { rel: 'b/1.jpg', author: 'TID', platform: 'Pixiv' },
+    { rel: 'b/2.jpg', author: '', authorUrl: 'https://nope.example', platform: '微博' }
+  ]);
+
+  assert.strictEqual(index.list.length, 2);
+  const meow = index.list[0];
+  assert.strictEqual(meow.name, '玖Meow');
+  assert.strictEqual(meow.count, 3);
+  assert.strictEqual(meow.authorUrl, 'https://space.bilibili.com/1');
+  assert.strictEqual(meow.platform, 'Bilibili');
+  assert.deepStrictEqual(meow.rels.slice().sort(), ['a/1.jpg', 'a/2.jpg', 'a/3.jpg']);
+  assert.strictEqual(index.get(' 玖meow ').count, 3);
+  assert.strictEqual(index.get('不存在'), null);
+  assert.strictEqual(index.list[1].authorUrl, '');
+});
+
+test('MetaFill：画师平台优先从主页域名推断，图站不当作画师平台', () => {
+  const index = MetaFill.buildAuthorIndex([
+    { rel: 'a', author: 'morimori', authorUrl: 'https://www.pixiv.net/users/14292311', platform: 'Konachan' },
+    { rel: 'b', author: 'morimori', authorUrl: 'https://www.pixiv.net/users/14292311', platform: 'Konachan' },
+    { rel: 'c', author: '无主页画师', platform: 'Konachan' }
+  ]);
+
+  assert.strictEqual(index.get('morimori').platform, 'Pixiv');
+  assert.strictEqual(index.get('无主页画师').platform, 'Konachan');
+});
+
+test('MetaFill：同来源按 sourceUrl 分组，只收 URL 型来源', () => {
+  const index = MetaFill.buildSourceIndex([
+    { rel: 'a', sourceUrl: 'https://www.bilibili.com/video/BV1', author: '玖Meow', authorUrl: 'u1', platform: 'Bilibili' },
+    { rel: 'b', sourceUrl: 'https://www.bilibili.com/video/BV1', author: '玖Meow', authorUrl: 'u1', platform: 'Bilibili' },
+    { rel: 'c', sourceUrl: 'https://www.bilibili.com/video/BV1', author: '', platform: '' },
+    { rel: 'd', sourceUrl: 'BV1', author: '不是链接' },
+    { rel: 'e', sourceUrl: '', author: '空来源' }
+  ]);
+
+  assert.strictEqual(index.list.length, 1);
+  const group = index.get('https://www.bilibili.com/video/BV1');
+  assert.strictEqual(group.count, 3);
+  assert.strictEqual(group.author, '玖Meow');
+  assert.strictEqual(group.authorUrl, 'u1');
+  assert.strictEqual(group.platform, 'Bilibili');
+  assert.deepStrictEqual(group.rels.slice().sort(), ['a', 'b', 'c']);
+  assert.strictEqual(index.list[0].author, '玖Meow');
+});
+
+test('MetaFill：域名识别平台，识别不了不猜', () => {
+  assert.strictEqual(MetaFill.inferPlatform('https://www.pixiv.net/artworks/123'), 'Pixiv');
+  assert.strictEqual(MetaFill.inferPlatform('https://space.bilibili.com/9147637'), 'Bilibili');
+  assert.strictEqual(MetaFill.inferPlatform('b23.tv/abc'), 'Bilibili');
+  assert.strictEqual(MetaFill.inferPlatform('https://m.weibo.cn/detail/1'), '微博');
+  assert.strictEqual(MetaFill.inferPlatform('https://x.com/a/status/1'), 'Twitter');
+  assert.strictEqual(MetaFill.inferPlatform('https://www.xiaohongshu.com/explore/1'), '小红书');
+  assert.strictEqual(MetaFill.inferPlatform('https://xhslink.com/a'), '小红书');
+  assert.strictEqual(MetaFill.inferPlatform('https://example.com/a'), '');
+  assert.strictEqual(MetaFill.inferPlatform('朋友分享'), '');
+  assert.strictEqual(MetaFill.inferPlatform(''), '');
+});
+
+test('MetaFill：同组继承只填空白，作者不一致时不带主页', () => {
+  const group = [
+    { rel: 'b', author: '玖Meow', authorUrl: 'https://space.bilibili.com/1', platform: 'Bilibili' },
+    { rel: 'c', author: '玖Meow' },
+    { rel: 'd', author: '别人', authorUrl: 'https://other.example', platform: '微博' }
+  ];
+
+  const empty = MetaFill.deriveFromGroup({ rel: 'a', author: '', authorUrl: '', platform: '' }, group);
+  assert.deepStrictEqual(empty.patch, {
+    author: '玖Meow',
+    authorUrl: 'https://space.bilibili.com/1',
+    platform: 'Bilibili'
+  });
+
+  const sameAuthor = MetaFill.deriveFromGroup({ rel: 'a', author: '玖Meow', authorUrl: '', platform: '' }, group);
+  assert.deepStrictEqual(sameAuthor.patch, {
+    authorUrl: 'https://space.bilibili.com/1',
+    platform: 'Bilibili'
+  });
+
+  const different = MetaFill.deriveFromGroup({ rel: 'a', author: '另一个人', authorUrl: '', platform: '' }, group);
+  assert.deepStrictEqual(different.patch, {});
+
+  const keep = MetaFill.deriveFromGroup({ rel: 'a', author: '玖Meow', authorUrl: 'keep', platform: 'keep' }, group);
+  assert.deepStrictEqual(keep.patch, {});
+});
+
+test('MetaFill：只有主题子目录适合按目录套用', () => {
+  assert.strictEqual(MetaFill.isThemeDir('emoticon/Zi_Series/001.jpg'), true);
+  assert.strictEqual(MetaFill.isThemeDir('emoticon/流光/002.gif'), true);
+  assert.strictEqual(MetaFill.isThemeDir('wallpapers&illustration/heng/0001.jpg'), false);
+  assert.strictEqual(MetaFill.isThemeDir('wallpapers&illustration/shu/0001.jpg'), false);
+  assert.strictEqual(MetaFill.isThemeDir('wallpapers&illustration/avatar/0002.jpg'), false);
+  assert.strictEqual(MetaFill.isThemeDir('emoticon/001.jpg'), false);
 });

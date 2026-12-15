@@ -253,10 +253,22 @@ function uploadHandler(req, res) {
 /** 上传结束后记录自动溯源信息（原始文件名 / EXIF 作者 / URL 来源），只填充空字段 */
 async function recordUploadMeta(results, opts = {}) {
   const changed = metadata.recordUpload(index, results, opts);
-  if (changed) {
-    await metadata.save();
-    schedulePublishPublic();
-  }
+  if (changed) await metadata.save();
+  // 上传 / 导入完成后自动套用规则（按目录、原文件名、来源域名补标签/平台等）
+  const targets = (Array.isArray(results) ? results : [])
+    .filter((r) => r && (r.status === 'ok' || r.status === 'duplicate'))
+    .map((r) => ({
+      rel: r.rel,
+      name: r.originalName || (r.rel ? path.basename(r.rel) : ''),
+      md5: r.md5 || ((index.items[r.rel] || {}).md5),
+      platform: opts.platform || '',
+      sourceUrl: opts.sourceUrl || ''
+    }));
+  let ruleChanged = 0;
+  try { ruleChanged = applyRulesToTargets(targets); }
+  catch (e) { logError('applyRulesToTargets', e); }
+  if (ruleChanged) { await metadata.save(); schedulePublishPublic(); }
+  else if (changed) schedulePublishPublic();
 }
 
 /* ---------- 公开标注：作者 / 来源随 Git 同步进入仓库 ---------- */
@@ -876,7 +888,7 @@ app.post('/api/meta', wrap(async (req, res) => {
       if (!Object.keys(fields).length) continue;
     }
     const before = JSON.stringify(metadata.brief(target.md5));
-    metadata.set(target.md5, fields, { lastPath: target.rel });
+    metadata.set(target.md5, fields, { lastPath: target.rel, source: 'manual' });
     if (JSON.stringify(metadata.brief(target.md5)) !== before) updated += 1;
   }
   if (updated > 0) { await metadata.save(); schedulePublishPublic(); }
@@ -931,7 +943,7 @@ app.post('/api/meta/batch', wrap(async (req, res) => {
       }
       if (Object.keys(fields).length) {
         const before = JSON.stringify(metadata.brief(md5));
-        metadata.set(md5, fields, { lastPath });
+        metadata.set(md5, fields, { lastPath, source: 'batch' });
         if (JSON.stringify(metadata.brief(md5)) !== before) changed = true;
       }
     }
@@ -942,7 +954,7 @@ app.post('/api/meta/batch', wrap(async (req, res) => {
       const add = String(item.appendNote).trim();
       if (add && !String(current.note || '').includes(add)) {
         const note = current.note ? `${current.note}\n${add}` : add;
-        metadata.set(md5, { note }, { lastPath });
+        metadata.set(md5, { note }, { lastPath, source: 'batch' });
         changed = true;
       }
     }
@@ -965,7 +977,7 @@ app.post('/api/meta/clear', wrap(async (req, res) => {
   for (const field of metadata.FIELDS) empty[field] = '';
   for (const target of targets) {
     if (metadata.get(target.md5)) {
-      metadata.set(target.md5, empty);
+      metadata.set(target.md5, empty, { source: 'clear' });
       cleared += 1;
     }
   }
@@ -1038,7 +1050,7 @@ app.post('/api/meta/tags/apply', wrap(async (req, res) => {
       ...add
     ])].slice(0, 30);
     if (JSON.stringify(current) === JSON.stringify(next)) continue;
-    metadata.set(target.md5, { tags: next }, { lastPath: target.rel });
+    metadata.set(target.md5, { tags: next }, { lastPath: target.rel, source: 'tag' });
     updated += 1;
   }
   if (updated) { await metadata.save(); schedulePublishPublic(); }
@@ -1233,6 +1245,700 @@ app.post('/api/provenance/iqdb', wrap(async (req, res) => {
   });
 }));
 
+/* ---------- 后台任务与整库快照 ---------- */
+
+const jobs = new Map();
+let jobSeq = 0;
+
+function createJob(label, type = 'task') {
+  const id = `job-${Date.now()}-${++jobSeq}`;
+  const job = {
+    id, type, label, state: 'running', phase: '准备中', detail: '',
+    done: 0, total: 0, bytes: 0, bytesTotal: 0,
+    error: '', createdAt: Date.now(), finishedAt: 0, canceled: false, result: null
+  };
+  jobs.set(id, job);
+  return job;
+}
+
+function finishJob(job, err) {
+  job.state = err ? 'failed' : 'done';
+  job.error = err ? (err.message || String(err)) : '';
+  job.finishedAt = Date.now();
+  job.phase = err ? '失败' : '完成';
+  const finished = [...jobs.values()].filter((j) => j.state !== 'running')
+    .sort((a, b) => b.finishedAt - a.finishedAt);
+  for (const old of finished.slice(30)) jobs.delete(old.id);
+}
+
+app.get('/api/jobs/:id', wrap(async (req, res) => {
+  const job = jobs.get(String(req.params.id || ''));
+  if (!job) return fail(res, 404, '任务不存在或已过期');
+  ok(res, job);
+}));
+
+app.post('/api/jobs/:id/cancel', wrap(async (req, res) => {
+  const job = jobs.get(String(req.params.id || ''));
+  if (!job) return fail(res, 404, '任务不存在或已过期');
+  job.canceled = true;
+  ok(res, { id: job.id, canceled: true });
+}));
+
+const SNAPSHOT_SKIP = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+
+async function walkFiles(root, base = root, out = []) {
+  let entries = [];
+  try { entries = await fsp.readdir(root, { withFileTypes: true }); } catch (e) { return out; }
+  for (const ent of entries) {
+    const abs = path.join(root, ent.name);
+    if (ent.isDirectory()) await walkFiles(abs, base, out);
+    else if (ent.isFile() && !SNAPSHOT_SKIP.has(ent.name)) {
+      out.push({ abs, rel: path.relative(base, abs).replace(/\\/g, '/') });
+    }
+  }
+  return out;
+}
+
+function snapshotStamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+async function freeBytesAt(dir) {
+  try {
+    const st = await fsp.statfs(dir);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch (e) { return null; }
+}
+
+async function copyFilePreserve(src, dst) {
+  await fsp.mkdir(path.dirname(dst), { recursive: true });
+  await fsp.copyFile(src, dst);
+  try {
+    const st = await fsp.stat(src);
+    await fsp.utimes(dst, st.atime, st.mtime);
+  } catch (e) { /* 时间戳失败不影响文件内容 */ }
+}
+
+async function snapshotCreateJob(job, target, withImages) {
+  const dir = path.join(target, `LTY-snapshot-${snapshotStamp()}-${Math.random().toString(36).slice(2, 6)}`);
+  job.detail = dir;
+  await fsp.mkdir(dir, { recursive: false });
+
+  job.phase = '写入元数据';
+  for (const [src, name] of [
+    [cfg._paths.metaFile, 'metadata.json'],
+    [cfg._paths.indexFile, 'index.json'],
+    [path.join(cfg._paths.imageRoot, 'attribution.json'), 'attribution.json']
+  ]) {
+    try { await fsp.copyFile(src, path.join(dir, name)); } catch (e) { /* 文件不存在则跳过 */ }
+  }
+  try {
+    const checks = {};
+    for (const [rel, it] of Object.entries(index.items || {})) if (it && it.md5) checks[rel] = it.md5;
+    await fsp.writeFile(path.join(dir, 'checksums.json'), JSON.stringify(checks), 'utf8');
+  } catch (e) { /* 校验清单失败不影响快照 */ }
+
+  let files = 0;
+  let bytes = 0;
+  if (withImages) {
+    job.phase = '统计文件';
+    const list = await walkFiles(cfg._paths.imageRoot);
+    const sizes = [];
+    let totalBytes = 0;
+    for (const f of list) {
+      const st = await fsp.stat(f.abs).catch(() => null);
+      sizes.push(st);
+      if (st) totalBytes += st.size;
+    }
+    job.total = list.length;
+    job.bytesTotal = totalBytes;
+    const free = await freeBytesAt(target);
+    if (free != null && free < totalBytes + 50 * 1024 * 1024) {
+      throw new Error(`备份盘剩余空间不足：需要约 ${storage.humanSize(totalBytes + 50 * 1024 * 1024)}，当前 ${storage.humanSize(free)}`);
+    }
+    job.phase = '复制图片';
+    for (let i = 0; i < list.length; i += 1) {
+      if (job.canceled) throw new Error('任务已取消');
+      const f = list[i];
+      const st = sizes[i];
+      if (!st) continue;
+      const dst = path.join(dir, 'images', f.rel);
+      await copyFilePreserve(f.abs, dst);
+      job.done += 1;
+      job.bytes += st.size;
+      files += 1;
+      bytes += st.size;
+      job.detail = f.rel;
+    }
+    job.phase = '校验';
+    const copied = await walkFiles(path.join(dir, 'images'));
+    if (copied.length !== files) throw new Error(`快照文件数不一致：${copied.length}/${files}`);
+  }
+
+  const data = {
+    version: 1,
+    created: new Date().toISOString(),
+    source: cfg.imageRoot,
+    images: withImages,
+    files,
+    bytes,
+    metadata: true,
+    index: true
+  };
+  await fsp.writeFile(path.join(dir, 'snapshot.json'), JSON.stringify(data, null, 2) + '\n', 'utf8');
+  finishJob(job);
+  job.result = { path: dir, files, bytes, images: withImages };
+  return dir;
+}
+
+app.post('/api/maintenance/snapshot', wrap(async (req, res) => {
+  const raw = String((req.body || {}).target || '').trim();
+  if (!raw) return fail(res, 400, '请填写备份目录');
+  const target = path.resolve(raw);
+  const inside = (root) => target === root || target.startsWith(root + path.sep);
+  if (inside(cfg._paths.repoRoot)) return fail(res, 400, '备份目录不能放在仓库内部（避免把快照提交进 Git）');
+  try { await fsp.mkdir(target, { recursive: true }); }
+  catch (e) { return fail(res, 400, `无法创建备份目录：${e.message}`); }
+  const withImages = (req.body || {}).images !== false;
+  const job = createJob(withImages ? '创建整库快照' : '备份元数据', 'snapshot');
+  snapshotCreateJob(job, target, withImages).catch((e) => {
+    if (job.canceled) e = new Error('任务已取消');
+    finishJob(job, e);
+  });
+  ok(res, { jobId: job.id });
+}));
+
+app.get('/api/maintenance/snapshots', wrap(async (req, res) => {
+  const raw = String(req.query.target || '').trim();
+  if (!raw) return ok(res, { items: [] });
+  const target = path.resolve(raw);
+  let entries = [];
+  try { entries = await fsp.readdir(target, { withFileTypes: true }); }
+  catch (e) { return ok(res, { items: [] }); }
+  const items = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || !ent.name.startsWith('LTY-snapshot-')) continue;
+    const dir = path.join(target, ent.name);
+    let snap;
+    try { snap = JSON.parse(await fsp.readFile(path.join(dir, 'snapshot.json'), 'utf8')); }
+    catch (e) { continue; }
+    items.push({ name: ent.name, path: dir, ...snap });
+  }
+  items.sort((a, b) => String(b.created).localeCompare(String(a.created)));
+  ok(res, { items });
+}));
+
+async function snapshotVerifyJob(job, dir, deep) {
+  const snap = JSON.parse(await fsp.readFile(path.join(dir, 'snapshot.json'), 'utf8'));
+  job.phase = '检查文件';
+  const result = { files: 0, bytes: 0, expectedFiles: snap.files || 0, expectedBytes: snap.bytes || 0, md5Checked: 0, md5Mismatch: 0, missing: [] };
+  if (snap.images) {
+    const list = await walkFiles(path.join(dir, 'images'));
+    job.total = list.length;
+    let checks = {};
+    if (deep) {
+      try { checks = JSON.parse(await fsp.readFile(path.join(dir, 'checksums.json'), 'utf8')); }
+      catch (e) { checks = {}; }
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      if (job.canceled) throw new Error('任务已取消');
+      const f = list[i];
+      const st = await fsp.stat(f.abs).catch(() => null);
+      if (st) { result.files += 1; result.bytes += st.size; }
+      if (deep && checks[f.rel]) {
+        const hash = crypto.createHash('md5').update(await fsp.readFile(f.abs)).digest('hex');
+        result.md5Checked += 1;
+        if (hash !== checks[f.rel]) result.md5Mismatch += 1;
+      }
+      job.done += 1;
+      job.detail = f.rel;
+    }
+  }
+  if (snap.images && (result.files !== result.expectedFiles || result.bytes !== result.expectedBytes)) {
+    throw new Error(`快照校验失败：文件 ${result.files}/${result.expectedFiles}，字节 ${result.bytes}/${result.expectedBytes}`);
+  }
+  if (deep && result.md5Mismatch) throw new Error(`快照 MD5 校验失败：${result.md5Mismatch} 个文件不一致`);
+  finishJob(job);
+  job.result = result;
+}
+
+app.post('/api/maintenance/snapshot/verify', wrap(async (req, res) => {
+  const dir = path.resolve(String((req.body || {}).path || '').trim());
+  if (!/^LTY-snapshot-/.test(path.basename(dir))) return fail(res, 400, '不是有效的快照目录');
+  try { await fsp.access(path.join(dir, 'snapshot.json')); }
+  catch (e) { return fail(res, 404, '快照清单不存在'); }
+  const job = createJob('校验快照', 'verify');
+  snapshotVerifyJob(job, dir, !!(req.body || {}).deep).catch((e) => finishJob(job, e));
+  ok(res, { jobId: job.id });
+}));
+
+async function fullRestoreJob(job, dir) {
+  const snap = JSON.parse(await fsp.readFile(path.join(dir, 'snapshot.json'), 'utf8'));
+  if (!snap.images) throw new Error('这个快照只包含元数据，不能恢复整库');
+  const imagesDir = path.join(dir, 'images');
+  const list = await walkFiles(imagesDir);
+  job.total = list.length;
+  job.bytesTotal = snap.bytes || 0;
+
+  const stamp = snapshotStamp();
+  const safetyRoot = path.join(cfg._paths.trashDir, `restore-${stamp}`);
+  await fsp.mkdir(safetyRoot, { recursive: true });
+  const oldRoot = path.join(safetyRoot, 'LTYpicture');
+  const metaBackup = path.join(cfg._paths.localDir, 'backups', `metadata-before-full-restore-${stamp}.json`);
+  const indexBackup = path.join(cfg._paths.localDir, 'backups', `index-before-full-restore-${stamp}.json`);
+  try { await fsp.copyFile(cfg._paths.metaFile, metaBackup); } catch (e) { /* 无文件 */ }
+  try { await fsp.copyFile(cfg._paths.indexFile, indexBackup); } catch (e) { /* 无文件 */ }
+
+  let renamed = false;
+  try {
+    if (await fsp.stat(cfg._paths.imageRoot).catch(() => null)) {
+      await fsp.rename(cfg._paths.imageRoot, oldRoot);
+      renamed = true;
+    }
+    await fsp.mkdir(cfg._paths.imageRoot, { recursive: true });
+    job.phase = '复制快照图片';
+    for (let i = 0; i < list.length; i += 1) {
+      if (job.canceled) throw new Error('任务已取消');
+      const f = list[i];
+      const dst = path.join(cfg._paths.imageRoot, f.rel);
+      await copyFilePreserve(f.abs, dst);
+      const st = await fsp.stat(f.abs).catch(() => null);
+      job.done += 1;
+      if (st) job.bytes += st.size;
+      job.detail = f.rel;
+    }
+    job.phase = '恢复元数据';
+    try { await fsp.copyFile(path.join(dir, 'metadata.json'), cfg._paths.metaFile); } catch (e) { /* 快照无元数据 */ }
+    try { await fsp.copyFile(path.join(dir, 'index.json'), cfg._paths.indexFile); } catch (e) { /* 快照无索引 */ }
+    try { await fsp.copyFile(path.join(dir, 'attribution.json'), path.join(cfg._paths.imageRoot, 'attribution.json')); } catch (e) { /* 无公开标注 */ }
+    await metadata.load(cfg);
+    index = await dedup.loadIndex(cfg);
+    scanCache.promise = null;
+    scanCache.at = 0;
+    await publishPublicAttribution().catch(() => null);
+    finishJob(job);
+    job.result = { path: dir, files: list.length, oldRoot: renamed ? oldRoot : '' };
+  } catch (e) {
+    // 回滚：删除新图库，恢复旧图库与元数据
+    await fsp.rm(cfg._paths.imageRoot, { recursive: true, force: true }).catch(() => {});
+    if (renamed) await fsp.rename(oldRoot, cfg._paths.imageRoot).catch(() => {});
+    try { await fsp.copyFile(metaBackup, cfg._paths.metaFile); } catch (err) { /* 无备份 */ }
+    try { await fsp.copyFile(indexBackup, cfg._paths.indexFile); } catch (err) { /* 无备份 */ }
+    await metadata.load(cfg).catch(() => {});
+    if (indexBackup) index = await dedup.loadIndex(cfg).catch(() => index);
+    throw e;
+  }
+}
+
+app.post('/api/maintenance/snapshot/restore', wrap(async (req, res) => {
+  const body = req.body || {};
+  const dir = path.resolve(String(body.path || '').trim());
+  if (!/^LTY-snapshot-/.test(path.basename(dir))) return fail(res, 400, '不是有效的快照目录');
+  let snap;
+  try { snap = JSON.parse(await fsp.readFile(path.join(dir, 'snapshot.json'), 'utf8')); }
+  catch (e) { return fail(res, 404, '快照清单不存在'); }
+
+  if (body.mode !== 'full') {
+    const metaSrc = path.join(dir, 'metadata.json');
+    let parsed;
+    try { parsed = JSON.parse(await fsp.readFile(metaSrc, 'utf8')); }
+    catch (e) { return fail(res, 400, '快照里没有可用的 metadata.json'); }
+    if (!parsed || !parsed.entries || typeof parsed.entries !== 'object') return fail(res, 400, '快照元数据格式不正确');
+    const backupDir = path.join(cfg._paths.localDir, 'backups');
+    await fsp.mkdir(backupDir, { recursive: true });
+    const before = path.join(backupDir, `metadata-before-snapshot-restore-${snapshotStamp()}.json`);
+    try { await fsp.copyFile(cfg._paths.metaFile, before); } catch (e) { /* 当前无元数据 */ }
+    await fsp.copyFile(metaSrc, cfg._paths.metaFile);
+    await metadata.load(cfg);
+    try { await fsp.copyFile(path.join(dir, 'attribution.json'), path.join(cfg._paths.imageRoot, 'attribution.json')); } catch (e) { /* 无公开标注 */ }
+    await publishPublicAttribution().catch(() => null);
+    await history.record(cfg, 'maintenance', `从快照恢复元数据：${path.basename(dir)}`);
+    return ok(res, { mode: 'metadata', entries: Object.keys(parsed.entries).length });
+  }
+
+  const job = createJob('恢复整库快照', 'restore');
+  fullRestoreJob(job, dir).catch((e) => finishJob(job, e));
+  ok(res, { jobId: job.id });
+}));
+
+/* ---------- 自动规则（按目录/文件名/来源域名补标注） ---------- */
+
+const rulesFile = path.join(cfg._paths.localDir, 'rules.json');
+let rulesStore = [];
+let rulesWriteChain = Promise.resolve();
+
+function cleanRuleTags(v) {
+  const arr = Array.isArray(v) ? v : String(v == null ? '' : v).split(/[,，;；|]/);
+  return [...new Set(arr.map((s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim())
+    .filter(Boolean))].slice(0, 30);
+}
+
+function normalizeRuleDir(v) {
+  return String(v || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+function normalizeRule(input) {
+  const rule = input && typeof input === 'object' ? input : {};
+  const match = {
+    dir: normalizeRuleDir(rule.match && rule.match.dir),
+    filename: String((rule.match && rule.match.filename) || '').trim().slice(0, 200),
+    sourceHost: String((rule.match && rule.match.sourceHost) || '').trim().toLowerCase().slice(0, 120)
+  };
+  if (!match.dir && !match.filename && !match.sourceHost) throw new Error('至少填写一个匹配条件（目录 / 文件名 / 来源域名）');
+  if (match.filename) {
+    try { new RegExp(match.filename, 'i'); }
+    catch (e) { throw new Error(`文件名正则不合法：${e.message}`); }
+  }
+  const apply = {
+    tags: cleanRuleTags(rule.apply && rule.apply.tags),
+    platform: String((rule.apply && rule.apply.platform) || '').trim().slice(0, 40),
+    source: String((rule.apply && rule.apply.source) || '').trim().slice(0, 500),
+    license: String((rule.apply && rule.apply.license) || '').trim().slice(0, 200),
+    note: String((rule.apply && rule.apply.note) || '').trim().slice(0, 1000)
+  };
+  if (!apply.tags.length && !apply.platform && !apply.source && !apply.license && !apply.note) {
+    throw new Error('至少填写一个动作（标签 / 平台 / 来源 / 许可 / 备注）');
+  }
+  return {
+    id: /^r-[\w-]{1,80}$/.test(String(rule.id || '')) ? rule.id : `r-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: String(rule.name || '').trim().slice(0, 60) || '未命名规则',
+    enabled: rule.enabled !== false,
+    match,
+    apply
+  };
+}
+
+async function loadRules() {
+  try {
+    const raw = JSON.parse(await fsp.readFile(rulesFile, 'utf8'));
+    const list = raw && Array.isArray(raw.rules) ? raw.rules : [];
+    rulesStore = list.map((r) => normalizeRule(r)).slice(0, 100);
+  } catch (e) {
+    rulesStore = [];
+  }
+  return rulesStore;
+}
+
+function saveRules() {
+  const json = JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), rules: rulesStore }, null, 2);
+  rulesWriteChain = rulesWriteChain.then(async () => {
+    await fsp.mkdir(path.dirname(rulesFile), { recursive: true });
+    const tmp = `${rulesFile}.tmp`;
+    await fsp.writeFile(tmp, json, 'utf8');
+    await fsp.rename(tmp, rulesFile);
+  }).catch((e) => console.error('[规则] 保存失败：', e.message));
+  return rulesWriteChain;
+}
+
+function ruleMatches(rule, ctx) {
+  const m = rule.match || {};
+  if (m.dir) {
+    const dir = m.dir.replace(/\/+$/, '');
+    if (!(ctx.rel === dir || ctx.rel.startsWith(`${dir}/`))) return false;
+  }
+  if (m.filename) {
+    try { if (!new RegExp(m.filename, 'i').test(ctx.name || '')) return false; }
+    catch (e) { return false; }
+  }
+  if (m.sourceHost) {
+    const hay = [ctx.platform, ctx.sourceUrl].filter(Boolean).join(' ').toLowerCase();
+    if (!hay.includes(m.sourceHost)) return false;
+  }
+  return true;
+}
+
+function applyRulesToEntry(entry, ctx, rules) {
+  const working = { ...entry };
+  let matched = false;
+  for (const rule of rules) {
+    if (!rule.enabled || !ruleMatches(rule, ctx)) continue;
+    matched = true;
+    const a = rule.apply || {};
+    const tags = [...new Set([
+      ...(Array.isArray(working.tags) ? working.tags : []),
+      ...(a.tags || [])
+    ])].slice(0, 30);
+    if (tags.length) working.tags = tags;
+    for (const field of ['platform', 'source', 'license']) {
+      if (!working[field] && a[field]) working[field] = a[field];
+    }
+    if (a.note && !String(working.note || '').includes(a.note)) {
+      working.note = working.note ? `${working.note}\n${a.note}`.slice(0, 1000) : a.note;
+    }
+  }
+  return matched ? working : null;
+}
+
+/** 把规则应用到一组目标；targets: [{rel, name, md5, platform?, sourceUrl?}] */
+function applyRulesToTargets(targets, rules = rulesStore) {
+  const active = (rules || []).filter((r) => r.enabled);
+  if (!active.length || !targets.length) return 0;
+  let updated = 0;
+  for (const t of targets) {
+    if (!t || !t.md5) continue;
+    const entry = metadata.get(t.md5) || {};
+    const working = applyRulesToEntry(entry, {
+      rel: t.rel || entry.lastPath || '',
+      name: t.name || path.basename(t.rel || ''),
+      platform: entry.platform || t.platform || '',
+      sourceUrl: entry.sourceUrl || t.sourceUrl || ''
+    }, active);
+    if (!working) continue;
+    const patch = {};
+    let diff = false;
+    for (const field of metadata.FIELDS) {
+      if (JSON.stringify(entry[field]) === JSON.stringify(working[field])) continue;
+      patch[field] = field === 'tags' ? (working.tags || []) : (working[field] || '');
+      diff = true;
+    }
+    if (!diff) continue;
+    metadata.set(t.md5, patch, { lastPath: t.rel || entry.lastPath, source: 'rule' });
+    updated += 1;
+  }
+  return updated;
+}
+
+app.get('/api/rules', wrap(async (req, res) => {
+  ok(res, { rules: rulesStore });
+}));
+
+app.post('/api/rules/save', wrap(async (req, res) => {
+  const list = Array.isArray((req.body || {}).rules) ? req.body.rules : null;
+  if (!list) return fail(res, 400, '缺少 rules');
+  if (list.length > 100) return fail(res, 400, '最多 100 条规则');
+  try {
+    rulesStore = list.map((r) => normalizeRule(r));
+  } catch (e) {
+    return fail(res, 400, e.message);
+  }
+  await saveRules();
+  ok(res, { rules: rulesStore });
+}));
+
+app.post('/api/rules/test', wrap(async (req, res) => {
+  await getIndex();
+  let rule;
+  try { rule = normalizeRule((req.body || {}).rule); }
+  catch (e) { return fail(res, 400, e.message); }
+  const sample = [];
+  let matched = 0;
+  for (const [rel, it] of Object.entries(index.items)) {
+    if (!it || !it.md5) continue;
+    const entry = metadata.get(it.md5) || {};
+    const ctx = {
+      rel, name: path.basename(rel),
+      platform: entry.platform || '',
+      sourceUrl: entry.sourceUrl || ''
+    };
+    if (!ruleMatches(rule, ctx)) continue;
+    matched += 1;
+    if (sample.length < 10) sample.push(rel);
+  }
+  ok(res, { matched, sample });
+}));
+
+app.post('/api/rules/apply', wrap(async (req, res) => {
+  await getIndex();
+  const id = String((req.body || {}).id || '').trim();
+  const rules = id ? rulesStore.filter((r) => r.id === id) : rulesStore;
+  if (!rules.length) return fail(res, 400, '没有可用的规则');
+  const targets = Object.entries(index.items).map(([rel, it]) => ({
+    rel, name: path.basename(rel), md5: it && it.md5
+  }));
+  const updated = applyRulesToTargets(targets, rules);
+  if (updated) { await metadata.save(); schedulePublishPublic(); }
+  await history.record(cfg, 'metadata', `应用自动规则：更新 ${updated} 张`);
+  ok(res, { updated, total: targets.length, rules: rules.length });
+}));
+
+/* ---------- 本地自动化（每日颜色/查重/索引） ---------- */
+
+const automationFile = path.join(cfg._paths.localDir, 'automation.json');
+const automationSettings = {
+  enabled: false, hour: 3,
+  tasks: { index: true, colors: true, dedup: true },
+  lastRunDay: '', lastRun: '', lastResult: null
+};
+let automationRunning = false;
+let automationJobId = '';
+
+function todayKey() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+async function loadAutomation() {
+  try {
+    const raw = JSON.parse(await fsp.readFile(automationFile, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      if (typeof raw.enabled === 'boolean') automationSettings.enabled = raw.enabled;
+      const hour = Number(raw.hour);
+      if (Number.isFinite(hour)) automationSettings.hour = Math.max(0, Math.min(23, Math.round(hour)));
+      if (raw.tasks && typeof raw.tasks === 'object') {
+        for (const key of ['index', 'colors', 'dedup']) {
+          if (typeof raw.tasks[key] === 'boolean') automationSettings.tasks[key] = raw.tasks[key];
+        }
+      }
+      if (raw.lastRunDay) automationSettings.lastRunDay = String(raw.lastRunDay);
+      if (raw.lastRun) automationSettings.lastRun = String(raw.lastRun);
+      if (raw.lastResult) automationSettings.lastResult = raw.lastResult;
+    }
+  } catch (e) { /* 首次运行 */ }
+}
+
+function saveAutomation() {
+  const json = JSON.stringify({
+    enabled: automationSettings.enabled,
+    hour: automationSettings.hour,
+    tasks: automationSettings.tasks,
+    lastRunDay: automationSettings.lastRunDay,
+    lastRun: automationSettings.lastRun,
+    lastResult: automationSettings.lastResult
+  }, null, 2);
+  return fsp.mkdir(path.dirname(automationFile), { recursive: true })
+    .then(() => fsp.writeFile(automationFile, json, 'utf8'))
+    .catch((e) => console.error('[自动化] 保存失败：', e.message));
+}
+
+async function runAutomation(job) {
+  const tasks = automationSettings.tasks;
+  if (tasks.index) {
+    job.phase = '重建索引';
+    scanCache.promise = null;
+    scanCache.at = 0;
+    await getIndex();
+  } else {
+    await getIndex();
+  }
+
+  let colorAdded = 0;
+  if (tasks.colors) {
+    job.phase = '补全颜色';
+    const cache = await loadColorCache();
+    const rels = Object.keys(index.items).filter((rel) => {
+      if (storage.categoryOf(rel, cfg) === 'emoticon') return false;
+      const it = index.items[rel] || {};
+      const hit = cache[rel];
+      return !(hit && hit.v === COLOR_ALGO_VERSION && hit.mtime === it.mtime &&
+        hit.size === it.size && hit.color && hit.bucket);
+    });
+    job.total = rels.length;
+    job.done = 0;
+    let cursor = 0;
+    let changed = false;
+    const workers = Array.from({ length: Math.min(4, rels.length) }, async () => {
+      for (;;) {
+        const i = cursor++;
+        if (i >= rels.length || job.canceled) return;
+        const rel = rels[i];
+        try {
+          const result = await dominantColorOf(cfg, rel);
+          const it = index.items[rel] || {};
+          cache[rel] = {
+            v: COLOR_ALGO_VERSION, mtime: it.mtime, size: it.size,
+            color: result.color, bucket: result.bucket, sets: result.sets
+          };
+          changed = true;
+          colorAdded += 1;
+        } catch (e) { /* 单张失败跳过 */ }
+        job.done += 1;
+        job.detail = rel;
+      }
+    });
+    await Promise.all(workers);
+    if (changed) await saveColorCache();
+  }
+
+  let groupResult = null;
+  if (tasks.dedup) {
+    job.phase = '查重扫描';
+    job.detail = '';
+    const scan = await dedup.scanLibrary(cfg, { deep: false, withCrops: true });
+    const merged = await dedup.reconcileScan(cfg, scan.items, index.items);
+    index.items = merged.items;
+    if (merged.changed) await dedup.saveIndex(cfg, index);
+    const threshold = Number(cfg.dedup.hammingThreshold) || 5;
+    const cropThreshold = Number(cfg.dedup.cropThreshold) || 5;
+    const muted = await dedup.loadIgnoreSet(cfg);
+    const groups = dedup.findDuplicateGroups(index, threshold, muted, { cfg, cropThreshold });
+    groupResult = {
+      scanned: Object.keys(index.items).length,
+      exactGroups: groups.exactGroups.length,
+      similarGroups: groups.similarGroups.length,
+      exactImages: groups.exactGroups.reduce((n, g) => n + g.length, 0),
+      similarImages: groups.similarGroups.reduce((n, g) => n + g.length, 0)
+    };
+  }
+
+  automationSettings.lastRunDay = todayKey();
+  automationSettings.lastRun = new Date().toISOString();
+  automationSettings.lastResult = {
+    at: automationSettings.lastRun,
+    colorAdded,
+    dedup: groupResult
+  };
+  await saveAutomation();
+  job.result = { colorAdded, dedup: groupResult, lastRun: automationSettings.lastRun };
+  finishJob(job);
+}
+
+async function checkAutomation() {
+  if (!automationSettings.enabled || automationRunning) return;
+  if (!automationSettings.tasks.index && !automationSettings.tasks.colors && !automationSettings.tasks.dedup) return;
+  const now = new Date();
+  if (now.getHours() < automationSettings.hour) return;
+  if (automationSettings.lastRunDay === todayKey()) return;
+  automationSettings.lastRunDay = todayKey();
+  await saveAutomation();
+  const job = createJob('每日自动任务', 'automation');
+  automationRunning = true;
+  automationJobId = job.id;
+  runAutomation(job).catch((e) => finishJob(job, e)).finally(() => {
+    automationRunning = false;
+    automationJobId = '';
+  });
+}
+
+app.get('/api/automation', wrap(async (req, res) => {
+  ok(res, {
+    ...automationSettings,
+    running: automationRunning,
+    jobId: automationJobId
+  });
+}));
+
+app.post('/api/automation/save', wrap(async (req, res) => {
+  const body = req.body || {};
+  if (typeof body.enabled === 'boolean') automationSettings.enabled = body.enabled;
+  const hour = Number(body.hour);
+  if (Number.isFinite(hour)) automationSettings.hour = Math.max(0, Math.min(23, Math.round(hour)));
+  if (body.tasks && typeof body.tasks === 'object') {
+    for (const key of ['index', 'colors', 'dedup']) {
+      if (typeof body.tasks[key] === 'boolean') automationSettings.tasks[key] = body.tasks[key];
+    }
+  }
+  await saveAutomation();
+  ok(res, { ...automationSettings });
+}));
+
+app.post('/api/automation/run', wrap(async (req, res) => {
+  if (automationRunning && automationJobId) return ok(res, { jobId: automationJobId, already: true });
+  const job = createJob('手动自动任务', 'automation');
+  automationRunning = true;
+  automationJobId = job.id;
+  runAutomation(job).catch((e) => finishJob(job, e)).finally(() => {
+    automationRunning = false;
+    automationJobId = '';
+  });
+  ok(res, { jobId: job.id });
+}));
+
+setInterval(() => { checkAutomation().catch(() => {}); }, 60 * 1000);
+setTimeout(() => { checkAutomation().catch(() => {}); }, 4000);
+
 /* ---------- 图库维护中心 ---------- */
 
 async function dirStats(dir) {
@@ -1311,6 +2017,55 @@ app.post('/api/maintenance/purge-trash', wrap(async (req, res) => {
   }
   await history.record(cfg, 'maintenance', `清空回收站：${batches.length} 个批次，${removed} 个文件`);
   ok(res, { batches: batches.length, removed });
+}));
+
+/** 某张图片的标注变更历史（rel 或 md5 二选一） */
+app.get('/api/meta/history', wrap(async (req, res) => {
+  await getIndex();
+  const rel = normalizeRelInput(req.query.rel);
+  const md5 = String(req.query.md5 || '').trim() ||
+    (rel && index.items[rel] ? index.items[rel].md5 : '');
+  if (!md5) return fail(res, 404, '图片不在索引中，请改用 md5 查询');
+  const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+  const items = await metadata.historyOf(md5, limit);
+  const entry = metadata.brief(md5);
+  ok(res, { md5, rel: rel || entry.lastPath || '', items, current: entry });
+}));
+
+/** 恢复到某条历史（side=before|after；after 为空即删除） */
+app.post('/api/meta/history/restore', wrap(async (req, res) => {
+  await getIndex();
+  const body = req.body || {};
+  const rel = normalizeRelInput(body.rel);
+  const md5 = String(body.md5 || '').trim() ||
+    (rel && index.items[rel] ? index.items[rel].md5 : '');
+  const id = String(body.id || '').trim();
+  if (!md5 || !id) return fail(res, 400, '缺少 md5 或历史记录 id');
+  const items = await metadata.historyOf(md5, 100000);
+  const rec = items.find((r) => r.id === id);
+  if (!rec) return fail(res, 404, '历史记录不存在（可能已被轮转）');
+  const side = body.side === 'after' ? 'after' : 'before';
+  const snapshot = side === 'after' ? rec.after : rec.before;
+  const entry = metadata.replaceEntry(md5, snapshot, { op: 'restore', ts: rec.ts });
+  await metadata.save();
+  schedulePublishPublic();
+  const lastPath = (entry && entry.lastPath) || (rec.before && rec.before.lastPath) || rel || '';
+  await history.record(cfg, 'metadata', `恢复标注历史：${lastPath || md5.slice(0, 8)}`, { md5, id, side });
+  ok(res, {
+    md5, rel: lastPath, side,
+    item: entry ? { rel: lastPath, md5, ...metadata.brief(md5) } : null
+  });
+}));
+
+/** 最近被删除/清空的标注 */
+app.get('/api/meta/history/deleted', wrap(async (req, res) => {
+  const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
+  const items = (await metadata.deletedEntries(limit)).map((r) => ({
+    id: r.id, ts: r.ts, md5: r.md5,
+    rel: (r.before && r.before.lastPath) || '',
+    before: r.before
+  }));
+  ok(res, { items });
 }));
 
 /** 从备份恢复元数据（恢复前会自动生成 before-restore 快照） */
@@ -1507,13 +2262,24 @@ app.post('/api/duplicates/scan', wrap(async (req, res) => {
   if (dupScanCache.key === cacheKey && dupScanCache.data) {
     return ok(res, dupScanCache.data);
   }
-  const groups = dedup.findDuplicateGroups(index, threshold, muted, { cfg, cropThreshold });
+  const groups = await dedup.findDuplicateGroupsAsync(index, threshold, muted, {
+    cfg,
+    cropThreshold,
+    cacheFile: cfg._paths.dedupPairsFile,
+    concurrency: Number(cfg.dedup.scanConcurrency) || undefined,
+    onWorkerError: (e) => logError('dedupWorker', e)
+  });
+  // 扫描期间可能发生的上传/删除：结果按当前索引再过滤一次，避免返回已删除的图
+  const live = new Set(Object.keys(index.items));
+  const prune = (list) => list
+    .map((g) => g.filter((rel) => live.has(rel)))
+    .filter((g) => g.length > 1);
   const data = {
-    exactGroups: groups.exactGroups.map((g) => decorateDupGroup(g, cropThreshold)),
-    similarGroups: groups.similarGroups.map((g) => decorateDupGroup(g, cropThreshold)),
+    exactGroups: prune(groups.exactGroups).map((g) => decorateDupGroup(g, cropThreshold)),
+    similarGroups: prune(groups.similarGroups).map((g) => decorateDupGroup(g, cropThreshold)),
     keepPriority: dedup.keepPriorityOf(cfg),
     cropThreshold,
-    scanned: Object.keys(index.items).length,
+    scanned: live.size,
     ignoredPairs: muted.size
   };
   dupScanCache = { key: cacheKey, data };
@@ -2666,6 +3432,8 @@ app.get(/^\/(?!api\/).*/, (req, res) => {
   await ensureDirs();
   await cleanTmp(); // 清理上次异常退出可能遗留的上传暂存文件
   await metadata.load(cfg); // 本地作者/出处标注（manager/.local/metadata.json）
+  await loadRules(); // 自动规则（manager/.local/rules.json）
+  await loadAutomation(); // 每日自动任务设置（manager/.local/automation.json）
   index = await dedup.loadIndex(cfg);
   // 生成公开的作者/来源文件（作者/来源会随 Git 同步进入仓库）
   schedulePublishPublic(800);

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>智能图床管理器 · 洛佬の美图</title>
-  <link rel="icon" href="brand-icon.png?v=2" />
+  <link rel="icon" href="brand-icon.png?v=3" />
   <meta name="theme-color" content="#66ccff" />
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="features.css" />
@@ -59,7 +59,7 @@
   <!-- ============ 顶部栏 ============ -->
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark"><img src="brand-icon.png?v=2" alt="" /></span>
+      <span class="brand-mark"><img src="brand-icon.png?v=3" alt="" /></span>
       <span class="brand-text">
         <span class="brand-name">智能图床管理器</span>
         <span class="brand-sub" id="repoLabel"></span>
@@ -400,6 +400,9 @@
                   <button class="menu-item" id="btnRandomApi" type="button" title="查看每个目录独立的随机图 API 地址">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg><span>随机图 API…</span>
                   </button>
+                  <button class="menu-item" id="btnRules" type="button" title="按目录/文件名/来源域名自动补标签，配置每日自动任务">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-sync"></use></svg><span>规则 / 自动化…</span>
+                  </button>
                   <a class="menu-item" id="btnAttribution" href="/attribution.html" target="_blank" rel="noopener" title="打开独立的标注工作台（适合大批量逐张补录）">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>标注工作台</span>
                   </a>
@@ -631,11 +634,13 @@
       </div>
       <div class="modal-body">
         <div class="meta-target" id="metaTarget"></div>
+        <div class="meta-quick" id="metaQuick" hidden></div>
         <div class="meta-coverage" id="metaCoverage"></div>
         <div class="opt-grid">
           <label class="opt">
             <span class="opt-label">作者 / 画师</span>
-            <input type="text" id="metaAuthor" maxlength="120" placeholder="例如：某画师名" />
+            <input type="text" id="metaAuthor" list="authorSuggest" autocomplete="off" maxlength="120" placeholder="例如：某画师名" />
+            <span class="author-hint" id="metaAuthorHint" hidden></span>
           </label>
           <label class="opt">
             <span class="opt-label">作者主页（可选）</span>
@@ -682,6 +687,7 @@
         <button class="btn small ghost" id="btnMetaExport" type="button" title="导出全部图片的标注表，可在 Excel 中补录后导入">导出 CSV</button>
         <button class="btn small ghost" id="btnMetaImport" type="button" title="导入 CSV：按 md5 或路径匹配">导入 CSV</button>
         <button class="btn small ghost danger" id="btnMetaClear" type="button">清空标注</button>
+        <button class="btn small ghost" id="btnMetaHistory" type="button" hidden title="查看这张图的作者/出处、标签、Alt 修改历史">历史</button>
         <span class="flex-sp"></span>
         <button class="btn ghost" data-close="metaPanel" type="button">取消</button>
         <button class="btn primary" id="btnMetaSave" type="button">保存标注</button>
@@ -715,6 +721,26 @@
         <span class="muted tag-foot-hint">点击标签名可直接筛选；重命名到已有标签会合并</span>
         <span class="flex-sp"></span>
         <button class="btn ghost" data-close="tagPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：标注历史 ============ -->
+  <div class="modal" id="metaHistoryPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="metaHistoryTitle">
+      <div class="modal-head">
+        <h3 id="metaHistoryTitle">标注历史 <span class="muted" id="metaHistoryMeta"></span></h3>
+        <button class="icon-btn" data-close="metaHistoryPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-history-list" id="metaHistoryList"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="metaHistoryHint">作者/出处、标签、Alt 的每次修改都会记录，可恢复任意一版。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="metaHistoryPanel" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -826,13 +852,94 @@
           <button class="btn small ghost danger" id="btnMaintTrash" type="button">清空回收站</button>
           <button class="btn small ghost" id="btnMaintPublish" type="button">重建公开标注</button>
         </div>
+        <h4 class="maint-subtitle">整库快照</h4>
+        <div class="snapshot-controls">
+          <input type="text" id="snapshotTarget" placeholder="备份目录绝对路径，例如 D:\\LuoBackup" />
+          <button class="btn small" id="btnSnapshotFull" type="button">创建完整快照</button>
+          <button class="btn small ghost" id="btnSnapshotMeta" type="button">仅备份元数据</button>
+          <button class="btn small ghost" id="btnSnapshotRefresh" type="button">刷新列表</button>
+        </div>
+        <label class="opt-check inline snapshot-deep">
+          <input type="checkbox" id="snapshotDeep" />
+          <span>校验时深度比对 MD5（较慢）</span>
+        </label>
+        <div class="snapshot-job" id="snapshotJob" hidden>
+          <div class="snapshot-progress"><div id="snapshotProgressFill"></div></div>
+          <div class="muted" id="snapshotJobText"></div>
+          <button class="btn small ghost" id="btnSnapshotCancel" type="button">取消任务</button>
+        </div>
+        <div class="snapshot-list" id="snapshotList"></div>
         <h4 class="maint-subtitle">元数据备份</h4>
         <div class="maint-backups" id="maintBackups"></div>
+        <h4 class="maint-subtitle">最近删除的标注</h4>
+        <div class="maint-backups" id="maintDeleted"></div>
       </div>
       <div class="modal-foot">
         <span class="muted" id="maintHint"></span>
         <span class="flex-sp"></span>
         <button class="btn ghost" data-close="maintenancePanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：规则 / 自动化 ============ -->
+  <div class="modal" id="rulesPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="rulesTitle">
+      <div class="modal-head">
+        <h3 id="rulesTitle">规则与自动化 <span class="muted" id="ruleMeta"></span></h3>
+        <button class="icon-btn" data-close="rulesPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="rule-toolbar">
+          <button class="btn small" id="btnRuleNew" type="button">新增规则</button>
+          <span class="muted">规则只修改本地标注（标签/平台/来源/许可/备注），不会移动或改名图片。</span>
+        </div>
+        <div class="rules-list" id="rulesList"></div>
+
+        <div class="rule-editor" id="ruleEditor" hidden>
+          <div class="rule-grid">
+            <label class="opt"><span class="opt-label">规则名称</span><input type="text" id="ruleName" maxlength="60" placeholder="例如：小红书导入" /></label>
+            <label class="opt"><span class="opt-label">目录前缀（可选）</span><input type="text" id="ruleDir" placeholder="wallpapers&illustration/heng" /></label>
+            <label class="opt"><span class="opt-label">文件名正则（可选）</span><input type="text" id="ruleFilename" placeholder="^xiaohongshu_" /></label>
+            <label class="opt"><span class="opt-label">来源域名（可选）</span><input type="text" id="ruleSourceHost" placeholder="xiaohongshu.com" /></label>
+          </div>
+          <div class="rule-grid">
+            <label class="opt"><span class="opt-label">追加标签（逗号分隔）</span><input type="text" id="ruleTags" placeholder="待核对, 小红书" /></label>
+            <label class="opt"><span class="opt-label">平台（仅填空）</span><input type="text" id="rulePlatform" maxlength="40" placeholder="小红书" /></label>
+            <label class="opt"><span class="opt-label">来源（仅填空）</span><input type="text" id="ruleSource" maxlength="500" placeholder="来源说明" /></label>
+            <label class="opt"><span class="opt-label">许可（仅填空）</span><input type="text" id="ruleLicense" maxlength="200" placeholder="转载需署名" /></label>
+            <label class="opt full"><span class="opt-label">备注（追加，可选）</span><textarea id="ruleNote" rows="2" maxlength="1000" placeholder="例如：由规则自动添加"></textarea></label>
+          </div>
+          <div class="rule-actions">
+            <button class="btn small ghost" id="btnRuleTest" type="button">测试匹配</button>
+            <span class="flex-sp"></span>
+            <button class="btn ghost" id="btnRuleCancel" type="button">取消</button>
+            <button class="btn primary" id="btnRuleSave" type="button">保存规则</button>
+          </div>
+        </div>
+
+        <h4 class="maint-subtitle">每日自动任务</h4>
+        <div class="automation-box">
+          <div class="automation-row">
+            <label class="opt-check inline"><input type="checkbox" id="autoEnabled" /><span>启用每日自动任务</span></label>
+            <label class="opt-check inline">时间 <input type="number" id="autoHour" min="0" max="23" step="1" /> 点后</label>
+          </div>
+          <div class="automation-row">
+            <label class="opt-check inline"><input type="checkbox" id="autoIndex" /><span>重建索引</span></label>
+            <label class="opt-check inline"><input type="checkbox" id="autoColors" /><span>补全颜色</span></label>
+            <label class="opt-check inline"><input type="checkbox" id="autoDedup" /><span>查重扫描</span></label>
+            <button class="btn small ghost" id="btnAutoRun" type="button">立即运行一次</button>
+          </div>
+          <div class="muted" id="autoStatus"></div>
+          <p class="muted automation-note">以图搜源会把图片上传到 IQDB，不放入自动任务；请在图片菜单里单张执行。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="rulesHint">规则按顺序执行：标签取并集，平台/来源/许可只填空，备注去重追加。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="rulesPanel" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -1525,6 +1632,7 @@
   <!-- 全局提示 -->
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
+  <script src="meta-fill.js"></script>
   <script src="app.js"></script>
   <script src="features.js"></script>
 </body>

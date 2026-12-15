@@ -425,7 +425,7 @@ function maintTime(ms) {
   return d.toLocaleString('zh-CN', { hour12: false });
 }
 
-function renderMaintenanceReport(rep, backups) {
+function renderMaintenanceReport(rep, backups, deleted) {
   const card = (k, v, s = '') => `<div class="maint-card"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
   const meta = rep.metadata || {};
   const cov = meta.coverage || {};
@@ -446,22 +446,36 @@ function renderMaintenanceReport(rep, backups) {
         <button class="btn small ghost" type="button" data-restore="${escapeHtml(b.name)}">恢复</button>
       </div>`).join('')
     : '<div class="muted" style="padding:16px 4px">还没有备份；每天首次写入元数据时会自动生成。</div>';
+  const dels = deleted || [];
+  $('maintDeleted').innerHTML = dels.length
+    ? dels.map((d) => {
+        const fields = Object.keys(d.before || {}).filter((k) => k !== 'lastPath' && k !== 'updatedAt').length;
+        return `<div class="maint-backup-row">
+          <span class="name" title="${escapeHtml(d.rel || d.md5)}">${escapeHtml(d.rel || d.md5.slice(0, 10))}</span>
+          <span class="muted">${maintTime(Date.parse(d.ts))} · ${fields} 个字段</span>
+          <button class="btn small ghost" type="button" data-deleted-restore="${escapeHtml(d.id)}" data-deleted-md5="${escapeHtml(d.md5)}">恢复</button>
+        </div>`;
+      }).join('')
+    : '<div class="muted" style="padding:12px 4px">没有最近删除的标注</div>';
 }
 
 async function loadMaintenance() {
   $('maintGrid').innerHTML = '<div class="muted">正在读取…</div>';
-  const [rep, backups] = await Promise.all([
+  const [rep, backups, deleted] = await Promise.all([
     api('/api/maintenance/report'),
-    api('/api/meta/backups')
+    api('/api/meta/backups'),
+    api('/api/meta/history/deleted?limit=20')
   ]);
-  renderMaintenanceReport(rep, (backups && backups.items) || []);
+  renderMaintenanceReport(rep, (backups && backups.items) || [], (deleted && deleted.items) || []);
   $('maintHint').textContent = '缓存目录：' + (rep.cacheDir || '');
 }
 
 async function openMaintenance() {
   openModal('maintenancePanel');
-  try { await loadMaintenance(); }
-  catch (e) { toast(`读取维护信息失败：${e.message}`, 'err'); }
+  try {
+    await loadMaintenance();
+    await loadSnapshots();
+  } catch (e) { toast(`读取维护信息失败：${e.message}`, 'err'); }
 }
 
 async function maintRun(btn, fn) {
@@ -531,6 +545,499 @@ if ($('maintBackups')) {
       toast('元数据已恢复', 'ok');
       await refreshLibrary();
     });
+  });
+}
+if ($('maintDeleted')) {
+  $('maintDeleted').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-deleted-restore]');
+    if (!btn) return;
+    await maintRun(btn, async () => {
+      await api('/api/meta/history/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ md5: btn.dataset.deletedMd5, id: btn.dataset.deletedRestore, side: 'before' })
+      });
+      toast('已恢复被删除的标注', 'ok');
+      await refreshLibrary();
+    });
+  });
+}
+
+/* ---------------- 整库快照 ---------------- */
+
+let snapshotCurrentJob = null;
+
+function snapshotTargetValue() {
+  return ($('snapshotTarget') ? $('snapshotTarget').value : '').trim();
+}
+
+function renderSnapshotJob(job) {
+  const box = $('snapshotJob');
+  if (!box) return;
+  box.hidden = false;
+  const pct = job.bytesTotal ? (job.bytes / job.bytesTotal) * 100
+    : job.total ? (job.done / job.total) * 100
+      : (job.state === 'running' ? 5 : 100);
+  $('snapshotProgressFill').style.width = `${Math.min(100, Math.max(0, pct)).toFixed(1)}%`;
+  const bits = [job.label, job.phase];
+  if (job.total) bits.push(`${job.done}/${job.total}`);
+  if (job.bytesTotal) bits.push(`${fmtSize(job.bytes)} / ${fmtSize(job.bytesTotal)}`);
+  if (job.detail) bits.push(job.detail);
+  if (job.error) bits.push(`错误：${job.error}`);
+  $('snapshotJobText').textContent = bits.filter(Boolean).join(' · ');
+}
+
+async function pollJob(jobId) {
+  for (;;) {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    renderSnapshotJob(job);
+    if (job.state !== 'running') return job;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+function renderSnapshotList(items) {
+  const box = $('snapshotList');
+  if (!box) return;
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="muted" style="padding:12px 4px">这个目录下还没有快照</div>';
+    return;
+  }
+  box.innerHTML = items.map((s) => {
+    const created = s.created ? new Date(s.created).toLocaleString('zh-CN', { hour12: false }) : s.name;
+    return `<div class="snapshot-row" data-snapshot-path="${escapeHtml(s.path)}">
+      <span class="name" title="${escapeHtml(s.path)}">${escapeHtml(created)}</span>
+      <span class="meta">${s.images ? '整库' : '仅元数据'} · ${s.files || 0} 个文件 · ${fmtSize(s.bytes || 0)}</span>
+      <span class="actions">
+        <button class="btn small ghost" type="button" data-snap-verify="1">校验</button>
+        <button class="btn small ghost" type="button" data-snap-meta="1">恢复元数据</button>
+        ${s.images ? '<button class="btn small ghost danger" type="button" data-snap-full="1">恢复整库</button>' : ''}
+      </span>
+    </div>`;
+  }).join('');
+}
+
+async function loadSnapshots() {
+  const box = $('snapshotList');
+  if (!box) return;
+  const target = snapshotTargetValue();
+  if (!target) {
+    box.innerHTML = '<div class="muted" style="padding:12px 4px">填写备份目录后显示快照列表</div>';
+    return;
+  }
+  box.innerHTML = '<div class="muted" style="padding:12px 4px">正在读取快照…</div>';
+  try {
+    const r = await api(`/api/maintenance/snapshots?target=${encodeURIComponent(target)}`);
+    renderSnapshotList(r.items || []);
+  } catch (e) {
+    box.innerHTML = `<div class="muted" style="padding:12px 4px">读取失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function startSnapshot(withImages) {
+  const target = snapshotTargetValue();
+  if (!target) return toast('请先填写备份目录', 'warn');
+  try { localStorage.setItem('lti.snapshotTarget', target); } catch (e) { /* 忽略 */ }
+  const buttons = [$('btnSnapshotFull'), $('btnSnapshotMeta')].filter(Boolean);
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const r = await api('/api/maintenance/snapshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, images: withImages })
+    });
+    snapshotCurrentJob = r.jobId;
+    const job = await pollJob(r.jobId);
+    if (job.state === 'done') {
+      toast(`快照完成：${job.result && job.result.path ? job.result.path : target}`, 'ok');
+    } else {
+      toast(`快照失败：${job.error || '未知错误'}`, 'err');
+    }
+    await loadSnapshots();
+  } catch (e) {
+    toast(`创建快照失败：${e.message}`, 'err');
+  } finally {
+    snapshotCurrentJob = null;
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function verifySnapshot(pathValue) {
+  try {
+    const r = await api('/api/maintenance/snapshot/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: pathValue, deep: !!($('snapshotDeep') && $('snapshotDeep').checked) })
+    });
+    snapshotCurrentJob = r.jobId;
+    const job = await pollJob(r.jobId);
+    if (job.state === 'done') {
+      const res = job.result || {};
+      toast(`校验通过：${res.files || 0} 个文件 · ${fmtSize(res.bytes || 0)}${res.md5Checked ? ` · MD5 ${res.md5Checked} 个` : ''}`, 'ok');
+    } else {
+      toast(`校验失败：${job.error || '未知错误'}`, 'err');
+    }
+  } catch (e) {
+    toast(`校验失败：${e.message}`, 'err');
+  } finally {
+    snapshotCurrentJob = null;
+  }
+}
+
+async function restoreSnapshotMeta(pathValue) {
+  const ok = await confirmDialog({
+    title: '恢复快照元数据',
+    message: '用这个快照里的 metadata.json 覆盖当前标注？',
+    detail: '覆盖前会自动把当前标注保存为 metadata-before-snapshot-restore 快照；只恢复作者/出处、标签、Alt 等，不动图片。',
+    okText: '恢复元数据',
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    const r = await api('/api/maintenance/snapshot/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: pathValue, mode: 'metadata' })
+    });
+    toast(`已恢复元数据：${r.entries || 0} 条`, 'ok');
+    await refreshLibrary();
+    await loadMaintenance();
+  } catch (e) {
+    toast(`恢复失败：${e.message}`, 'err');
+  }
+}
+
+async function restoreSnapshotFull(pathValue) {
+  const ok = await confirmDialog({
+    title: '恢复整库快照',
+    message: '用这个快照覆盖当前图库图片和标注？',
+    detail: '当前图库会先整体移到 .trash/restore-…（可在回收站目录手动找回）；恢复在后台进行，完成后会自动重新加载图库。',
+    okText: '恢复整库',
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    const r = await api('/api/maintenance/snapshot/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: pathValue, mode: 'full' })
+    });
+    snapshotCurrentJob = r.jobId;
+    const job = await pollJob(r.jobId);
+    if (job.state === 'done') {
+      const old = job.result && job.result.oldRoot ? `；旧图库在 ${job.result.oldRoot}` : '';
+      toast(`整库恢复完成${old}`, 'ok');
+      await refreshLibrary();
+      await loadMaintenance();
+      await loadSnapshots();
+    } else {
+      toast(`恢复失败：${job.error || '未知错误'}`, 'err');
+    }
+  } catch (e) {
+    toast(`恢复失败：${e.message}`, 'err');
+  } finally {
+    snapshotCurrentJob = null;
+  }
+}
+
+if ($('snapshotTarget')) {
+  try {
+    const saved = localStorage.getItem('lti.snapshotTarget');
+    if (saved) $('snapshotTarget').value = saved;
+  } catch (e) { /* 忽略 */ }
+  $('snapshotTarget').addEventListener('change', () => {
+    try { localStorage.setItem('lti.snapshotTarget', snapshotTargetValue()); } catch (e) { /* 忽略 */ }
+    loadSnapshots();
+  });
+}
+if ($('btnSnapshotFull')) $('btnSnapshotFull').addEventListener('click', () => startSnapshot(true));
+if ($('btnSnapshotMeta')) $('btnSnapshotMeta').addEventListener('click', () => startSnapshot(false));
+if ($('btnSnapshotRefresh')) $('btnSnapshotRefresh').addEventListener('click', () => loadSnapshots());
+if ($('btnSnapshotCancel')) {
+  $('btnSnapshotCancel').addEventListener('click', async () => {
+    if (!snapshotCurrentJob) return toast('当前没有进行中的任务', 'warn');
+    try {
+      await api(`/api/jobs/${encodeURIComponent(snapshotCurrentJob)}/cancel`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+      });
+      toast('已请求取消，当前文件处理完后停止', 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+if ($('snapshotList')) {
+  $('snapshotList').addEventListener('click', async (e) => {
+    const row = e.target.closest('[data-snapshot-path]');
+    if (!row) return;
+    const pathValue = row.dataset.snapshotPath;
+    if (e.target.closest('[data-snap-verify]')) return verifySnapshot(pathValue);
+    if (e.target.closest('[data-snap-meta]')) return restoreSnapshotMeta(pathValue);
+    if (e.target.closest('[data-snap-full]')) return restoreSnapshotFull(pathValue);
+  });
+}
+
+/* ---------------- 规则 / 自动化 ---------------- */
+
+let rulesData = [];
+let editingRuleId = '';
+
+function ruleSummary(rule) {
+  const m = rule.match || {};
+  const a = rule.apply || {};
+  const left = [];
+  if (m.dir) left.push(`目录 ${m.dir}`);
+  if (m.filename) left.push(`文件名 /${m.filename}/`);
+  if (m.sourceHost) left.push(`来源 ${m.sourceHost}`);
+  const right = [];
+  if (Array.isArray(a.tags) && a.tags.length) right.push(`标签 ${a.tags.join('、')}`);
+  if (a.platform) right.push(`平台 ${a.platform}`);
+  if (a.source) right.push(`来源 ${a.source}`);
+  if (a.license) right.push(`许可 ${a.license}`);
+  if (a.note) right.push(`备注 ${a.note}`);
+  return `${left.join(' · ') || '无匹配条件'} → ${right.join(' · ') || '无动作'}`;
+}
+
+function renderRules() {
+  const box = $('rulesList');
+  if (!box) return;
+  const enabled = rulesData.filter((r) => r.enabled).length;
+  $('ruleMeta').textContent = `共 ${rulesData.length} 条 · 启用 ${enabled} 条`;
+  box.innerHTML = rulesData.length
+    ? rulesData.map((rule) => `<div class="rule-row" data-rule-id="${escapeHtml(rule.id)}">
+        <label class="opt-check inline" title="启用/停用这条规则">
+          <input type="checkbox" data-rule-toggle ${rule.enabled ? 'checked' : ''} />
+        </label>
+        <span class="rule-name">${escapeHtml(rule.name || '未命名规则')}</span>
+        <span class="rule-summary">${escapeHtml(ruleSummary(rule))}</span>
+        <span class="rule-actions">
+          <button class="btn small ghost" type="button" data-rule-edit="1">编辑</button>
+          <button class="btn small ghost" type="button" data-rule-apply="1">应用到现有</button>
+          <button class="btn small ghost danger" type="button" data-rule-delete="1">删除</button>
+        </span>
+      </div>`).join('')
+    : '<div class="rule-empty">还没有规则；点「新增规则」按目录、文件名或来源域名自动补标签。</div>';
+}
+
+function openRuleEditor(rule) {
+  editingRuleId = rule ? rule.id : '';
+  $('ruleEditor').hidden = false;
+  $('ruleName').value = rule ? rule.name || '' : '';
+  $('ruleDir').value = rule && rule.match ? rule.match.dir || '' : '';
+  $('ruleFilename').value = rule && rule.match ? rule.match.filename || '' : '';
+  $('ruleSourceHost').value = rule && rule.match ? rule.match.sourceHost || '' : '';
+  $('ruleTags').value = rule && rule.apply && Array.isArray(rule.apply.tags) ? rule.apply.tags.join(', ') : '';
+  $('rulePlatform').value = rule && rule.apply ? rule.apply.platform || '' : '';
+  $('ruleSource').value = rule && rule.apply ? rule.apply.source || '' : '';
+  $('ruleLicense').value = rule && rule.apply ? rule.apply.license || '' : '';
+  $('ruleNote').value = rule && rule.apply ? rule.apply.note || '' : '';
+  $('ruleName').focus();
+}
+
+function readRuleForm() {
+  const old = rulesData.find((r) => r.id === editingRuleId);
+  return {
+    id: editingRuleId,
+    name: $('ruleName').value.trim(),
+    enabled: old ? old.enabled : true,
+    match: {
+      dir: $('ruleDir').value.trim(),
+      filename: $('ruleFilename').value.trim(),
+      sourceHost: $('ruleSourceHost').value.trim()
+    },
+    apply: {
+      tags: $('ruleTags').value,
+      platform: $('rulePlatform').value.trim(),
+      source: $('ruleSource').value.trim(),
+      license: $('ruleLicense').value.trim(),
+      note: $('ruleNote').value.trim()
+    }
+  };
+}
+
+async function saveRulesToServer(list) {
+  const r = await api('/api/rules/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rules: list })
+  });
+  rulesData = r.rules || [];
+  renderRules();
+  $('ruleEditor').hidden = true;
+  editingRuleId = '';
+}
+
+async function loadRulesPanel() {
+  try {
+    const [r, a] = await Promise.all([api('/api/rules'), api('/api/automation')]);
+    rulesData = r.rules || [];
+    renderRules();
+    $('ruleEditor').hidden = true;
+    editingRuleId = '';
+    $('autoEnabled').checked = !!a.enabled;
+    $('autoHour').value = String(a.hour != null ? a.hour : 3);
+    $('autoIndex').checked = !!(a.tasks && a.tasks.index);
+    $('autoColors').checked = !!(a.tasks && a.tasks.colors);
+    $('autoDedup').checked = !!(a.tasks && a.tasks.dedup);
+    renderAutoStatus(a);
+    if (a.running && a.jobId) pollAutomationJob(a.jobId);
+  } catch (e) {
+    toast(`读取规则失败：${e.message}`, 'err');
+  }
+}
+
+function renderAutoStatus(a) {
+  const box = $('autoStatus');
+  if (!box) return;
+  if (a && a.running) {
+    box.textContent = '自动任务运行中…';
+    return;
+  }
+  if (!a || !a.lastRun) {
+    box.textContent = '还没有运行记录';
+    return;
+  }
+  const res = a.lastResult || {};
+  const bits = [`上次运行：${new Date(a.lastRun).toLocaleString('zh-CN', { hour12: false })}`];
+  if (res.colorAdded != null) bits.push(`补全颜色 ${res.colorAdded} 张`);
+  if (res.dedup) bits.push(`查重 ${res.dedup.exactGroups} 个完全重复组 / ${res.dedup.similarGroups} 个相似组`);
+  box.textContent = bits.join(' · ');
+}
+
+async function pollAutomationJob(jobId) {
+  for (;;) {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    const box = $('autoStatus');
+    if (box) {
+      box.textContent = `${job.label} · ${job.phase}` +
+        (job.total ? ` · ${job.done}/${job.total}` : '') +
+        (job.detail ? ` · ${job.detail}` : '');
+    }
+    if (job.state !== 'running') {
+      if (job.state === 'done') {
+        const res = job.result || {};
+        toast(`自动任务完成：补全颜色 ${res.colorAdded || 0} 张` +
+          (res.dedup ? ` · 查重 ${res.dedup.exactGroups} 个完全重复组` : ''), 'ok');
+      } else {
+        toast(`自动任务失败：${job.error || '未知错误'}`, 'err');
+      }
+      try { renderAutoStatus(await api('/api/automation')); } catch (e) { /* 忽略 */ }
+      refreshLibrary();
+      return job;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+const saveAutomationSettings = debounce(async () => {
+  try {
+    await api('/api/automation/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: $('autoEnabled').checked,
+        hour: Number($('autoHour').value) || 0,
+        tasks: {
+          index: $('autoIndex').checked,
+          colors: $('autoColors').checked,
+          dedup: $('autoDedup').checked
+        }
+      })
+    });
+  } catch (e) { toast(`保存自动任务设置失败：${e.message}`, 'err'); }
+}, 300);
+
+if ($('btnRules')) {
+  $('btnRules').addEventListener('click', () => {
+    openModal('rulesPanel');
+    loadRulesPanel();
+  });
+}
+if ($('btnRuleNew')) $('btnRuleNew').addEventListener('click', () => openRuleEditor(null));
+if ($('btnRuleCancel')) {
+  $('btnRuleCancel').addEventListener('click', () => {
+    $('ruleEditor').hidden = true;
+    editingRuleId = '';
+  });
+}
+if ($('btnRuleTest')) {
+  $('btnRuleTest').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/rules/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule: readRuleForm() })
+      });
+      toast(`匹配 ${r.matched} 张${r.sample && r.sample.length ? `，例如：${r.sample.slice(0, 3).join('、')}` : ''}`, 'ok', { duration: 6000 });
+    } catch (e) { toast(`测试失败：${e.message}`, 'err'); }
+  });
+}
+if ($('btnRuleSave')) {
+  $('btnRuleSave').addEventListener('click', async () => {
+    const rule = readRuleForm();
+    const next = [...rulesData];
+    const idx = next.findIndex((r) => r.id === rule.id);
+    if (idx >= 0) next[idx] = rule; else next.push(rule);
+    try { await saveRulesToServer(next); toast('规则已保存', 'ok'); }
+    catch (e) { toast(`保存失败：${e.message}`, 'err'); }
+  });
+}
+if ($('rulesList')) {
+  $('rulesList').addEventListener('click', async (e) => {
+    const row = e.target.closest('[data-rule-id]');
+    if (!row) return;
+    const id = row.dataset.ruleId;
+    const rule = rulesData.find((r) => r.id === id);
+    if (!rule) return;
+    if (e.target.closest('[data-rule-edit]')) return openRuleEditor(rule);
+    if (e.target.closest('[data-rule-apply]')) {
+      try {
+        const r = await api('/api/rules/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id })
+        });
+        toast(`规则已应用：更新 ${r.updated} 张`, 'ok');
+        await refreshLibrary();
+      } catch (err) { toast(`应用失败：${err.message}`, 'err'); }
+      return;
+    }
+    if (e.target.closest('[data-rule-delete]')) {
+      const ok = await confirmDialog({
+        title: '删除规则',
+        message: `删除规则「${rule.name}」？`,
+        detail: '只删除规则本身，不会撤销已经写入的标注。',
+        okText: '删除',
+        danger: true
+      });
+      if (!ok) return;
+      try { await saveRulesToServer(rulesData.filter((r) => r.id !== id)); toast('规则已删除', 'ok'); }
+      catch (err) { toast(`删除失败：${err.message}`, 'err'); }
+    }
+  });
+  $('rulesList').addEventListener('change', async (e) => {
+    const input = e.target.closest('[data-rule-toggle]');
+    if (!input) return;
+    const row = input.closest('[data-rule-id]');
+    const rule = rulesData.find((r) => r.id === row.dataset.ruleId);
+    if (!rule) return;
+    rule.enabled = input.checked;
+    try { await saveRulesToServer(rulesData); }
+    catch (err) { toast(`保存失败：${err.message}`, 'err'); loadRulesPanel(); }
+  });
+}
+['autoEnabled', 'autoHour', 'autoIndex', 'autoColors', 'autoDedup'].forEach((id) => {
+  const el = $(id);
+  if (el) el.addEventListener('change', saveAutomationSettings);
+});
+if ($('btnAutoRun')) {
+  $('btnAutoRun').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/automation/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      await pollAutomationJob(r.jobId);
+    } catch (e) { toast(`启动自动任务失败：${e.message}`, 'err'); }
   });
 }
 

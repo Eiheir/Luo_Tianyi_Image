@@ -38,6 +38,7 @@
 const crypto = require('crypto');
 const fsp = require('fs/promises');
 const path = require('path');
+const os = require('os');
 const sharp = require('sharp');
 
 /** 图库内认可的图片扩展名（小写） */
@@ -268,6 +269,30 @@ function sameOrientationCropCandidate(a, b) {
   return Math.abs(arA - arB) / Math.max(arA, arB) >= CROP_SAME_AR_DIFF_MIN;
 }
 
+/**
+ * 每图描述量缓存（方向 / 宽高比 / 面积 / 是否壁纸）。
+ * 全库查重会做上百万次两两比较，这些量只与图片本身和当前配置有关；
+ * 重复跑路径正则与除法会被比较次数放大。WeakMap 以条目对象为键，
+ * 不往索引数据里塞字段；配置对象变化时自动失效（测试会传不同的 cfg）。
+ */
+const itemDescCache = new WeakMap();
+function descOf(item, cfg) {
+  if (!item) return null;
+  const hit = itemDescCache.get(item);
+  if (hit && hit.cfg === cfg) return hit;
+  const d = {
+    cfg,
+    // rel 为空时返回 false；需要"无 rel 也放行"语义的调用方自行用 rel 判断
+    wp: isWallpaperRel(item.rel, cfg),
+    orient: orientationOfItem(item, cfg),
+    ar: arOf(item),
+    area: (Number(item.w) || 0) * (Number(item.h) || 0),
+    emoticon: emoticonThemeOf(item.rel, cfg)
+  };
+  itemDescCache.set(item, d);
+  return d;
+}
+
 /** 壁纸目录正则（按配置缓存，避免逐文件重复构造；支持自定义 wallpaperDir） */
 let wallpaperReCache = { base: '', re: null };
 function wallpaperDirRe(cfg) {
@@ -482,19 +507,18 @@ function bestCropMatch(chash, crops, targetAR) {
  */
 function cropDistanceOf(a, b, cropThreshold, cfg) {
   if (!a || !b || !a.chash || !b.chash || !Array.isArray(a.crops) || !Array.isArray(b.crops)) return null;
-  // 仅壁纸三分类参与裁切比对（旧索引若给表情包残留过裁切指纹，这里直接拒绝）
-  if ((a.rel && !isWallpaperRel(a.rel, cfg)) || (b.rel && !isWallpaperRel(b.rel, cfg))) return null;
-  const orientA = orientationOfItem(a, cfg);
-  const orientB = orientationOfItem(b, cfg);
-  if (!orientA || !orientB || orientA === orientB) return null; // 同方向交给整图 dHash
-  const arA = arOf(a);
-  const arB = arOf(b);
-  if (!arA || !arB) return null;
+  const da = descOf(a, cfg);
+  const db = descOf(b, cfg);
+  // 仅壁纸三分类参与裁切比对（旧索引若给表情包残留过裁切指纹，这里直接拒绝）。
+  // 保留原有的 "rel 为空则放行" 语义：无 rel 的临时对象仍可走裁切比对。
+  if ((a.rel && !da.wp) || (b.rel && !db.wp)) return null;
+  if (!da.orient || !db.orient || da.orient === db.orient) return null; // 同方向交给整图 dHash
+  if (!da.ar || !db.ar) return null;
 
   // A 整图 vs B 中与 A 同宽高比的裁切；B 整图 vs A 中与 B 同宽高比的裁切
   const d = Math.min(
-    bestCropMatch(a.chash, b.crops, arA),
-    bestCropMatch(b.chash, a.crops, arB)
+    bestCropMatch(a.chash, b.crops, da.ar),
+    bestCropMatch(b.chash, a.crops, db.ar)
   );
   return d <= cropThreshold ? d : null;
 }
@@ -893,20 +917,18 @@ function patchThumbOf(item, cache) {
  */
 function smallCropMatch(a, b, cache, cfg) {
   if (!a || !b || !a.rel || !b.rel) return null;
-  if (!isWallpaperRel(a.rel, cfg) || !isWallpaperRel(b.rel, cfg)) return null;
-  const orientA = orientationOfItem(a, cfg);
-  const orientB = orientationOfItem(b, cfg);
-  if (!orientA || !orientB || orientA !== orientB) return null;
+  const da = descOf(a, cfg);
+  const db = descOf(b, cfg);
+  if (!da.wp || !db.wp) return null;
+  if (!da.orient || !db.orient || da.orient !== db.orient) return null;
 
-  const areaA = (Number(a.w) || 0) * (Number(a.h) || 0);
-  const areaB = (Number(b.w) || 0) * (Number(b.h) || 0);
+  const areaA = da.area;
+  const areaB = db.area;
   if (!areaA || !areaB) return null;
   const areaRatio = Math.min(areaA, areaB) / Math.max(areaA, areaB);
   if (areaRatio > CROP_SMALL_AREA_MAX) return null;
-  const arA = arOf(a);
-  const arB = arOf(b);
-  if (!arA || !arB) return null;
-  if (Math.abs(arA - arB) / Math.max(arA, arB) > CROP_SMALL_AR_DIFF) return null;
+  if (!da.ar || !db.ar) return null;
+  if (Math.abs(da.ar - db.ar) / Math.max(da.ar, db.ar) > CROP_SMALL_AR_DIFF) return null;
 
   const profile = Math.max(
     profileCorr(a.rowProf, b.rowProf),
@@ -1311,14 +1333,12 @@ function watermarkCropMatch(a, b, cache, cfg, score1d) {
  */
 function textVariantMatch(a, b, cache, cfg) {
   if (!a || !b || !a.rel || !b.rel) return null;
-  if (!isWallpaperRel(a.rel, cfg) || !isWallpaperRel(b.rel, cfg)) return null;
-  const orientA = orientationOfItem(a, cfg);
-  const orientB = orientationOfItem(b, cfg);
-  if (!orientA || !orientB || orientA !== orientB) return null;
-  const arA = arOf(a);
-  const arB = arOf(b);
-  if (!arA || !arB) return null;
-  if (Math.abs(arA - arB) / Math.max(arA, arB) > CROP_TEXT_AR_DIFF) return null;
+  const da = descOf(a, cfg);
+  const db = descOf(b, cfg);
+  if (!da.wp || !db.wp) return null;
+  if (!da.orient || !db.orient || da.orient !== db.orient) return null;
+  if (!da.ar || !db.ar) return null;
+  if (Math.abs(da.ar - db.ar) / Math.max(da.ar, db.ar) > CROP_TEXT_AR_DIFF) return null;
 
   const va = rawThumbOf(a, cache);
   const vb = rawThumbOf(b, cache);
@@ -1330,9 +1350,16 @@ function textVariantMatch(a, b, cache, cfg) {
   const ch = Math.floor(h / CROP_TEXT_ROWS);
   if (cw < 3 || ch < 3) return null;
 
+  // 通过条件等价于"有效区块数 ≥16 且低于 0.9 的区块不超过 floor((有效数-1)/2)"。
+  // 逐块扫描时用剩余块数上界提前判断：一旦即使剩余块全部有效也无法满足，
+  // 立即返回 null。判定结果与原实现完全一致，只是不再算完 32 个区块。
   const vals = [];
+  let below = 0;
   for (let ry = 0; ry < CROP_TEXT_ROWS; ry++) {
     for (let rx = 0; rx < CROP_TEXT_COLS; rx++) {
+      const remain = (CROP_TEXT_ROWS - ry) * CROP_TEXT_COLS - rx - 1;
+      const maxValid = vals.length + remain + 1; // 当前块 + 剩余块全部有效时的上限
+      if (maxValid < CROP_TEXT_MIN_CELLS || below > Math.floor((maxValid - 1) / 2)) return null;
       let n = 0;
       let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
       for (let y = ry * ch; y < (ry + 1) * ch; y++) {
@@ -1350,7 +1377,9 @@ function textVariantMatch(a, b, cache, cfg) {
       const vbb = sbb - sb * sb / n;
       // 纯色/近纯色区块无法计算相关，跳过（常见于海报的纯色文字条）
       if (vaa <= 1e-6 || vbb <= 1e-6) continue;
-      vals.push(cov / Math.sqrt(vaa * vbb));
+      const corr = cov / Math.sqrt(vaa * vbb);
+      if (corr < CROP_TEXT_MEDIAN_MIN) below += 1;
+      vals.push(corr);
     }
   }
   if (vals.length < CROP_TEXT_MIN_CELLS) return null;
@@ -1389,11 +1418,15 @@ function nccCropMatch(a, b, cache, cfg) {
   if (!a || !b || !a.thumb || !b.thumb ||
       !Array.isArray(a.rowProf) || !Array.isArray(b.rowProf) ||
       !Array.isArray(a.colProf) || !Array.isArray(b.colProf)) return null;
-  if ((a.rel && !isWallpaperRel(a.rel, cfg)) || (b.rel && !isWallpaperRel(b.rel, cfg))) return null;
-  const orientA = orientationOfItem(a, cfg);
-  const orientB = orientationOfItem(b, cfg);
-  if (!orientA || !orientB) return null;
-  if (orientA === orientB && !sameOrientationCropCandidate(a, b)) return null;
+  const da = descOf(a, cfg);
+  const db = descOf(b, cfg);
+  // 与旧实现一致：rel 为空的对象不因"非壁纸"被拒绝
+  if ((a.rel && !da.wp) || (b.rel && !db.wp)) return null;
+  if (!da.orient || !db.orient) return null;
+  if (da.orient === db.orient) {
+    if (!da.ar || !db.ar) return null;
+    if (Math.abs(da.ar - db.ar) / Math.max(da.ar, db.ar) < CROP_SAME_AR_DIFF_MIN) return null;
+  }
 
   const profile = Math.max(
     profileCorr(a.rowProf, b.rowProf),
@@ -1402,7 +1435,7 @@ function nccCropMatch(a, b, cache, cfg) {
   if (profile < CROP_PROFILE_MIN) return null;
   // 24px 廉价预筛：通过后再做 48px 精算（以及灰区缩放/二维复核）
   const pre = nccBest(a, b, cache, CROP_NCC_PREFLIGHT_SIZE);
-  const crossOrientation = orientA !== orientB;
+  const crossOrientation = da.orient !== db.orient;
   if (pre.score < CROP_NCC_PREFLIGHT_MIN) {
     // 跨方向真裁切可能因缩放/水印导致一维 NCC 只有 0.55~0.6；
     // 这类候选交给 patch 粗筛 + 二维 NCC + 分块相关兜底。
@@ -2107,49 +2140,13 @@ function pickKeep(items, cfg) {
  * @param {number} opts.cropThreshold 局部裁切相似阈值（默认 5）
  */
 function findDuplicateGroups(index, threshold, muted = new Set(), opts = {}) {
-  const items = index.items;
-  const rels = Object.keys(items);
   const cfg = opts.cfg || null;
   const cropThreshold = Number.isFinite(Number(opts.cropThreshold)) ? Number(opts.cropThreshold) : 5;
-
-  // 表情包作用域预计算：全库按图对比对时避免重复解析路径
-  const emoticonTheme = new Map();
-  for (const rel of rels) emoticonTheme.set(rel, emoticonThemeOf(rel, cfg));
-  const sameEmoticonScope = (a, b) => {
-    const ta = emoticonTheme.get(a);
-    const tb = emoticonTheme.get(b);
-    if (ta === null && tb === null) return true;
-    return ta !== null && ta === tb;
-  };
-
-  // —— MD5 精确分组（不受忽略影响：字节级相同是客观事实） ——
-  //     表情包按主题目录隔离：同 md5 也不跨主题、不跨分类归组 ——
-  const byMd5 = new Map();
-  for (const rel of rels) {
-    const m = items[rel].md5;
-    if (!m) continue;
-    const theme = emoticonTheme.get(rel);
-    const key = theme === null ? m : `${m}#emoticon:${theme}`;
-    if (!byMd5.has(key)) byMd5.set(key, []);
-    byMd5.get(key).push(rel);
-  }
-  const exactGroups = [...byMd5.values()].filter((g) => g.length > 1);
-
-  // —— 相似贪心聚类：整图 dHash 优先；不命中时追加局部裁切比对 ——
-  //     跨方向走固定裁切指纹 + NCC，同方向（宽高比差异明显）走 NCC ——
-  //     被忽略（muted）的图片不参与相似归组 ——
+  const prepared = prepareGrouping(index, muted, cfg);
+  const { exactGroups, order, itemOf } = prepared;
   const used = new Set(exactGroups.flat());
   const similarGroups = [];
   const nccCache = new Map(); // 缩略图 48px 版本缓存，跨组复用
-  const order = rels.filter((r) => !used.has(r) && (items[r].dhash || items[r].chash) && !muted.has(r));
-
-  // 索引条目本身不含 rel（rel 是 Map 的 key），而裁切比对需要 rel 做
-  // 壁纸目录判断与缩略图缓存键；这里统一包一层，避免缓存键全部变成 undefined。
-  const decorated = new Map();
-  const itemOf = (rel) => {
-    if (!decorated.has(rel)) decorated.set(rel, { rel, ...items[rel] });
-    return decorated.get(rel);
-  };
 
   for (let i = 0; i < order.length; i++) {
     if (used.has(order[i])) continue;
@@ -2159,33 +2156,7 @@ function findDuplicateGroups(index, threshold, muted = new Set(), opts = {}) {
     for (let j = i + 1; j < order.length; j++) {
       if (used.has(order[j])) continue;
       const other = itemOf(order[j]);
-      // 表情包只与本主题目录内的文件比对，避免跨主题/跨分类误报
-      if (!sameEmoticonScope(pivot.rel, other.rel)) continue;
-      let d = pivot.dhash && other.dhash ? hammingDistance(pivot.dhash, other.dhash) : 64;
-      if (d > threshold) {
-        // 整图不像时，先看是否为"同图异字/局部覆盖"版本；再走局部裁切链路。
-        const textD = textVariantMatch(pivot, other, nccCache, cfg);
-        if (textD !== null) {
-          d = Math.round((1 - textD) * 64);
-        } else {
-          // 跨方向先试固定位置裁切指纹（快），未命中再用投影预筛 + 滑窗 NCC；
-          // 同方向没有对应宽高比的裁切指纹，直接走 NCC（仅宽高比差异明显时）
-          const cropD = cropDistanceOf(pivot, other, cropThreshold, cfg);
-          if (cropD !== null) {
-            d = cropD;
-          } else {
-            const nccD = nccCropMatch(pivot, other, nccCache, cfg);
-            if (nccD !== null) {
-              d = nccD;
-            } else {
-              // 同方向细节裁切：整图 NCC 失效时用 patch 粗筛 + 96px 局部验证兜底
-              const smallD = smallCropMatch(pivot, other, nccCache, cfg);
-              if (smallD === null) continue;
-              d = smallD;
-            }
-          }
-        }
-      }
+      if (!pairMatch(pivot, other, nccCache, cfg, threshold, cropThreshold)) continue;
       group.push(order[j]);
       used.add(order[j]);
     }
@@ -2194,11 +2165,438 @@ function findDuplicateGroups(index, threshold, muted = new Set(), opts = {}) {
   return { exactGroups, similarGroups };
 }
 
+/**
+ * 单对相似判定（查重扫描的最小工作单元）。
+ * 顺序与原实现完全一致：表情包作用域 → 整图 dHash → 同图异字 → 固定裁切指纹
+ * → 滑窗 NCC → 小面积细节裁切。返回命中信息或 null；判定结果与拆出前逐字节一致。
+ * 抽成独立函数后，worker 线程与主线程可以跑同一份判定代码。
+ *
+ * @returns {{distance:number, via:'dhash'|'text'|'crop'|'ncc', score?:number}|null}
+ */
+function pairMatch(pivot, other, cache, cfg, threshold, cropThreshold) {
+  if (!pivot || !other) return null;
+  const da = descOf(pivot, cfg);
+  const db = descOf(other, cfg);
+  // 表情包只与本主题目录内的文件比对，避免跨主题/跨分类误报
+  if (da.emoticon === null && db.emoticon === null) {
+    // 双方都不是表情包：允许
+  } else if (da.emoticon === null || db.emoticon === null || da.emoticon !== db.emoticon) {
+    return null;
+  }
+
+  let d = pivot.dhash && other.dhash ? hammingDistance(pivot.dhash, other.dhash) : 64;
+  if (d <= threshold) return { distance: d, via: 'dhash' };
+
+  // 局部裁切链路只对壁纸三分类有意义
+  if (!da.wp || !db.wp) return null;
+  const sameOrient = !!da.orient && da.orient === db.orient;
+  const arDiff = da.ar && db.ar ? Math.abs(da.ar - db.ar) / Math.max(da.ar, db.ar) : 1;
+
+  // 同图异字/局部覆盖：同方向、构图窗口基本一致
+  if (sameOrient && arDiff <= CROP_TEXT_AR_DIFF) {
+    const text = textVariantMatch(pivot, other, cache, cfg);
+    if (text !== null) return { distance: Math.round((1 - text) * 64), via: 'text', score: text };
+  }
+  // 跨方向先试固定位置裁切指纹（快），再走投影预筛 + 滑窗 NCC
+  if (!sameOrient) {
+    const cropD = cropDistanceOf(pivot, other, cropThreshold, cfg);
+    if (cropD !== null) return { distance: cropD, via: 'crop' };
+  }
+  // 同方向只在宽高比差异明显时复核（同方向二次裁切）
+  if (!sameOrient || arDiff >= CROP_SAME_AR_DIFF_MIN) {
+    const nccD = nccCropMatch(pivot, other, cache, cfg);
+    if (nccD !== null) return { distance: nccD, via: 'ncc', score: nccD };
+  }
+  // 同方向细节裁切：只处理小面积（≤25%）候选
+  if (sameOrient && arDiff <= CROP_SMALL_AR_DIFF && da.area && db.area &&
+      Math.min(da.area, db.area) / Math.max(da.area, db.area) <= CROP_SMALL_AREA_MAX) {
+    const smallD = smallCropMatch(pivot, other, cache, cfg);
+    if (smallD !== null) return { distance: smallD, via: 'ncc', score: smallD };
+  }
+  return null;
+}
+
+/**
+ * 归组前的公共准备：MD5 精确组 + 参与相似比较的稳定顺序 + 带 rel 的条目包装。
+ * findDuplicateGroups（同步）、并行扫描与增量扫描共用，确保三者的顺序与作用域一致。
+ */
+function prepareGrouping(index, muted, cfg) {
+  const items = (index && index.items) || {};
+  const rels = Object.keys(items);
+
+  // —— MD5 精确分组（不受忽略影响：字节级相同是客观事实） ——
+  //     表情包按主题目录隔离：同 md5 也不跨主题、不跨分类归组 ——
+  const byMd5 = new Map();
+  for (const rel of rels) {
+    const m = (items[rel] || {}).md5;
+    if (!m) continue;
+    const theme = emoticonThemeOf(rel, cfg);
+    const key = theme === null ? m : `${m}#emoticon:${theme}`;
+    if (!byMd5.has(key)) byMd5.set(key, []);
+    byMd5.get(key).push(rel);
+  }
+  const exactGroups = [...byMd5.values()].filter((g) => g.length > 1);
+  const exactSet = new Set(exactGroups.flat());
+
+  // —— 相似贪心聚类：整图 dHash 优先；不命中时追加局部裁切比对 ——
+  //     被忽略（muted）的图片不参与相似归组；无任何指纹的条目不参与 ——
+  const order = rels.filter((r) => !exactSet.has(r) && (items[r].dhash || items[r].chash) && !muted.has(r));
+
+  // 索引条目本身不含 rel（rel 是 Map 的 key），而裁切比对需要 rel 做
+  // 壁纸目录判断与缩略图缓存键；这里统一包一层，避免缓存键全部变成 undefined。
+  const decorated = new Map();
+  const itemOf = (rel) => {
+    if (!decorated.has(rel)) decorated.set(rel, { rel, ...items[rel] });
+    return decorated.get(rel);
+  };
+
+  return { exactGroups, order, itemOf };
+}
+
+/* ---------------------------------------------------------------
+ * 并行 / 增量查重
+ * ---------------------------------------------------------------
+ * 目录里 1600 张图时，两两比较约 103 万对，同步执行会占满事件循环十几秒，
+ * 期间上传、缩略图等请求全部排队。这里把"逐对打分"交给 worker 线程，
+ * 主线程只做归组重放；同时把已确认的正样本对落盘，图库只增删少量文件时
+ * 只计算新涉及的对。
+ *
+ * 正确性关键：全量扫描会计算【所有】i<j 的对（包括贪心会跳过的对），
+ * 因此缓存是一份完整的"正样本矩阵"（未出现即判定为不相似）。之后无论
+ * 顺序如何变化，用同一份矩阵重放贪心，结果都与全量扫描一致。
+ * --------------------------------------------------------------- */
+
+const DEDUP_SCAN_ALGO = 1; // 判定逻辑版本：通道/阈值实现变化时递增，令旧缓存失效
+const PAIRS_CACHE_VERSION = 1;
+const INLINE_PAIR_LIMIT = 30000; // 少于该对数时主线程分片执行，省掉 worker 克隆成本
+const WORKER_YIELD_EVERY = 4096;
+
+/** 查重结果缓存键：阈值、忽略集合、分类目录等任一变化都换 key */
+function pairsCacheKey(cfg, threshold, cropThreshold, muted) {
+  const c = (cfg && cfg.classify) || {};
+  return crypto.createHash('sha1').update([
+    `algo=${DEDUP_SCAN_ALGO}`,
+    `crop=${CROP_VERSION}`,
+    `t=${threshold}`,
+    `ct=${cropThreshold}`,
+    `wd=${c.wallpaperDir || ''}`,
+    `ed=${c.emoticonDir || ''}`,
+    `ar=${c.avatarRatioMax || ''}`,
+    `m=${[...muted].sort().join('\u0000')}`
+  ].join('|')).digest('hex');
+}
+
+/** 单图指纹签名：参与判定的字段任一变化即视为变更（宁可不必要地全量，也不复用旧判定） */
+function itemSignature(it) {
+  if (!it) return '';
+  return [
+    it.md5 || '', it.dhash || '', it.chash || '', it.cropVersion || 0,
+    it.w || 0, it.h || 0,
+    it.thumb ? 1 : 0,
+    Array.isArray(it.crops) ? it.crops.length : 0,
+    Array.isArray(it.rowProf) ? 1 : 0,
+    Array.isArray(it.colProf) ? 1 : 0
+  ].join('|');
+}
+
+async function loadPairsCache(file) {
+  try {
+    const obj = JSON.parse(await fsp.readFile(file, 'utf8'));
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch (e) { return null; }
+}
+
+/** 同一进程内的缓存写入串行化：避免两次并发扫描同时写同一个 tmp 文件 */
+let pairsCacheWriteChain = Promise.resolve();
+
+function savePairsCache(file, data) {
+  const run = async () => {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(data), 'utf8');
+    await fsp.rename(tmp, file);
+  };
+  const p = pairsCacheWriteChain.then(run, run);
+  pairsCacheWriteChain = p.catch(() => {});
+  return p;
+}
+
+/** 默认 worker 数：留一点余量给主线程/系统，最多 8 个 */
+function defaultScanConcurrency() {
+  const n = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  return Math.min(8, Math.max(2, n));
+}
+
+/**
+ * 生成按行分片的配对计划：
+ *  - matrix（全量）：行 i 有 n-1-i 对
+ *  - incremental：行 i 为新增项时取所有 j>i；否则只取 j 为新增项且 j>i
+ * 返回 rowStarts（前缀和）与 addStart（非新增行在 addedIdx 中的起点）。
+ */
+function buildPairPlan(n, addedIdx, isAdded) {
+  const rowStarts = new Array(n + 1);
+  const addStart = new Array(n);
+  const len = addedIdx ? addedIdx.length : 0;
+  let total = 0;
+  let k = 0;
+  for (let i = 0; i < n; i++) {
+    rowStarts[i] = total;
+    if (addedIdx) {
+      while (k < len && addedIdx[k] <= i) k += 1;
+      addStart[i] = k;
+      total += isAdded[i] ? (n - 1 - i) : (len - k);
+    } else {
+      total += n - 1 - i;
+    }
+  }
+  rowStarts[n] = total;
+  return { rowStarts, addStart, total };
+}
+
+/** 行内第 off 个配对对应的 j（matrix 与 incremental 共用） */
+function pairJOf(ctx, i, off) {
+  if (!ctx.addedIdx || ctx.isAdded[i]) return i + 1 + off;
+  return ctx.addedIdx[ctx.addStart[i] + off];
+}
+
+/** 主线程分片执行（小任务/worker 不可用时），每 4096 对让出一次事件循环 */
+async function computePairsInline(ctx) {
+  const { order, itemOf, cfg, threshold, cropThreshold, rowStarts } = ctx;
+  const cache = new Map();
+  const out = [];
+  let tick = 0;
+  for (let i = 0; i < order.length; i++) {
+    const rows = rowStarts[i + 1] - rowStarts[i];
+    const pivot = itemOf(order[i]);
+    for (let k = 0; k < rows; k++) {
+      const j = pairJOf(ctx, i, k);
+      const hit = pairMatch(pivot, itemOf(order[j]), cache, cfg, threshold, cropThreshold);
+      if (hit) out.push({ i, j, d: hit.distance, via: hit.via, score: hit.score });
+      tick += 1;
+      if (tick % WORKER_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
+    }
+  }
+  return out;
+}
+
+/** 取单图参与判定的最小字段集（不把 md5/size/标注等无关字段复制进 worker） */
+function slimItemForScan(it) {
+  if (!it) return {};
+  return {
+    dhash: it.dhash, w: it.w, h: it.h,
+    chash: it.chash, crops: it.crops, cropVersion: it.cropVersion,
+    thumb: it.thumb, rowProf: it.rowProf, colProf: it.colProf
+  };
+}
+
+/**
+ * worker 并行执行：按配对总数均分区间，每个 worker 只处理自己的一段。
+ * workerData 会各复制一份条目快照（13MB 量级），相对于十几秒的计算可忽略。
+ */
+function computePairsWorkers(ctx, concurrency) {
+  const { Worker } = require('worker_threads');
+  const workerFile = path.join(__dirname, 'dedup-worker.js');
+  const total = ctx.total;
+  const want = Math.max(1, Math.min(Number(concurrency) || defaultScanConcurrency(), 16, total));
+  const ranges = [];
+  for (let w = 0; w < want; w += 1) {
+    const start = Math.floor(total * w / want);
+    const end = Math.floor(total * (w + 1) / want);
+    if (start < end) ranges.push({ start, end });
+  }
+
+  const workerItems = {};
+  for (const rel of ctx.order) workerItems[rel] = slimItemForScan(ctx.items[rel]);
+  const basePayload = {
+    items: workerItems,
+    order: ctx.order,
+    cfg: { classify: (ctx.cfg && ctx.cfg.classify) || {} },
+    threshold: ctx.threshold,
+    cropThreshold: ctx.cropThreshold,
+    rowStarts: ctx.rowStarts,
+    addStart: ctx.addStart,
+    addedIdx: ctx.addedIdx,
+    isAdded: ctx.isAdded
+  };
+
+  const runOne = (range) => new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new Worker(workerFile, { workerData: { ...basePayload, start: range.start, end: range.end } });
+    } catch (e) { reject(e); return; }
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (worker) worker.terminate().catch(() => {});
+      if (err) reject(err); else resolve(value);
+    };
+    worker.once('message', (msg) => finish(null, msg));
+    worker.once('error', (err) => finish(err));
+    worker.once('exit', (code) => {
+      if (!settled && code !== 0) finish(new Error(`查重 worker 异常退出（code ${code}）`));
+    });
+  });
+
+  return Promise.all(ranges.map(runOne)).then((msgs) => {
+    const out = [];
+    for (const msg of msgs) {
+      for (const p of (msg && msg.positives) || []) {
+        out.push({ i: p[0], j: p[1], d: p[2], via: p[3], score: p[4] });
+      }
+    }
+    return out;
+  });
+}
+
+/**
+ * 并行 + 增量查重（server 使用）。
+ * @param {object} opts.cfg 运行配置
+ * @param {number} opts.cropThreshold 局部裁切阈值
+ * @param {string} [opts.cacheFile] 正样本缓存文件（省略则不使用缓存）
+ * @param {number} [opts.concurrency] worker 数
+ * @param {Function} [opts.onWorkerError] worker 失败降级时的回调
+ * @returns {Promise<{exactGroups:Array<string[]>, similarGroups:Array<string[]>}>}
+ */
+async function findDuplicateGroupsAsync(index, threshold, muted = new Set(), opts = {}) {
+  const cfg = opts.cfg || null;
+  const cropThreshold = Number.isFinite(Number(opts.cropThreshold)) ? Number(opts.cropThreshold) : 5;
+  const prepared = prepareGrouping(index, muted, cfg);
+  const { exactGroups, order } = prepared;
+  const n = order.length;
+  if (!n) return { exactGroups, similarGroups: [] };
+
+  const currentSig = new Map();
+  for (const rel of order) currentSig.set(rel, itemSignature(index.items[rel]));
+
+  const useCache = opts.useCache !== false && !!opts.cacheFile;
+  const cacheKey = pairsCacheKey(cfg, threshold, cropThreshold, muted);
+  const cache = useCache ? await loadPairsCache(opts.cacheFile) : null;
+
+  // hits：数值键 i*n+j → 命中信息。全量时来自本次计算；增量时先装载旧矩阵。
+  const hits = new Map();
+  let added = order;
+  let incremental = false;
+
+  if (cache && cache.v === PAIRS_CACHE_VERSION && cache.algo === DEDUP_SCAN_ALGO &&
+      cache.key === cacheKey && cache.complete === true &&
+      Array.isArray(cache.order) && cache.sigs && Array.isArray(cache.positives)) {
+    let changed = false;
+    const kept = [];
+    for (const rel of cache.order) {
+      if (!currentSig.has(rel)) continue; // 已删除/移出查重范围
+      if (cache.sigs[rel] !== currentSig.get(rel)) { changed = true; break; }
+      kept.push(rel);
+    }
+    if (changed) {
+      // 有图片内容变化：旧矩阵不再可信，走全量
+    } else {
+      const keptSet = new Set(kept);
+      added = order.filter((rel) => !keptSet.has(rel));
+      incremental = true;
+      const orderSet = new Set(order);
+      const idxOf = new Map(order.map((rel, i) => [rel, i]));
+      for (const p of cache.positives) {
+        if (!Array.isArray(p) || p.length < 3) continue;
+        const a = p[0], b = p[1];
+        if (!orderSet.has(a) || !orderSet.has(b)) continue;
+        const ia = idxOf.get(a), ib = idxOf.get(b);
+        if (ia === undefined || ib === undefined || ia === ib) continue;
+        const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
+        hits.set(lo * n + hi, { distance: Number(p[2]) || 0, via: p[3] || '', score: p[4] });
+      }
+    }
+  }
+
+  // 需要新计算的对：全量 = 全部 i<j；增量 = 任一端为新增项
+  let addedIdx = null;
+  let isAdded = null;
+  if (incremental) {
+    const idxOf = new Map(order.map((rel, i) => [rel, i]));
+    addedIdx = added.map((rel) => idxOf.get(rel)).sort((a, b) => a - b);
+    isAdded = new Uint8Array(n);
+    for (const i of addedIdx) isAdded[i] = 1;
+  }
+
+  const plan = buildPairPlan(n, addedIdx, isAdded);
+  if (plan.total > 0) {
+    const ctx = {
+      items: index.items,
+      order,
+      itemOf: prepared.itemOf,
+      cfg,
+      threshold,
+      cropThreshold,
+      rowStarts: plan.rowStarts,
+      addStart: plan.addStart,
+      addedIdx: addedIdx && addedIdx.length ? addedIdx : null,
+      isAdded,
+      total: plan.total
+    };
+    let results;
+    const inlineLimit = Number.isFinite(Number(opts.inlineLimit)) ? Number(opts.inlineLimit) : INLINE_PAIR_LIMIT;
+    if (plan.total <= inlineLimit) {
+      results = await computePairsInline(ctx);
+    } else {
+      try {
+        results = await computePairsWorkers(ctx, opts.concurrency);
+      } catch (e) {
+        if (typeof opts.onWorkerError === 'function') {
+          try { opts.onWorkerError(e); } catch (ignored) { /* 回调异常不影响降级 */ }
+        }
+        results = await computePairsInline(ctx);
+      }
+    }
+    for (const r of results) hits.set(r.i * n + r.j, { distance: r.d, via: r.via, score: r.score });
+  }
+
+  // —— 贪心重放：与全量扫描使用同一份完整矩阵与同一遍历顺序 ——
+  const used = new Set(exactGroups.flat());
+  const similarGroups = [];
+  for (let i = 0; i < n; i++) {
+    if (used.has(order[i])) continue;
+    const group = [order[i]];
+    used.add(order[i]);
+    for (let j = i + 1; j < n; j++) {
+      if (used.has(order[j])) continue;
+      if (!hits.has(i * n + j)) continue;
+      group.push(order[j]);
+      used.add(order[j]);
+    }
+    if (group.length > 1) similarGroups.push(group);
+  }
+
+  // —— 写回完整正样本矩阵，供下次增量扫描复用 ——
+  if (useCache) {
+    const positives = [];
+    for (const [key, r] of hits) {
+      const i = Math.floor(key / n);
+      const j = key % n;
+      if (!(i < j) || !order[i] || !order[j]) continue;
+      positives.push([order[i], order[j], r.distance, r.via, r.score]);
+    }
+    const data = {
+      v: PAIRS_CACHE_VERSION,
+      algo: DEDUP_SCAN_ALGO,
+      key: cacheKey,
+      complete: true,
+      createdAt: Date.now(),
+      order: order.slice(),
+      sigs: Object.fromEntries(currentSig),
+      positives
+    };
+    try { await savePairsCache(opts.cacheFile, data); } catch (e) { /* 缓存写失败不影响本次结果 */ }
+  }
+
+  return { exactGroups, similarGroups };
+}
+
 module.exports = {
   md5Of, dhashOf, hammingDistance,
   loadIndex, saveIndex, scanLibrary, reconcileScan, setIndexItem, deleteIndexItem, walkImages,
   refreshItem,
-  compareAgainstLibrary, findDuplicateGroups, extSetOf,
+  compareAgainstLibrary, findDuplicateGroups, findDuplicateGroupsAsync, extSetOf,
+  prepareGrouping, pairMatch,
   orientationOf, orientationOfItem, keepPriorityOf, pickKeep,
   cropHashesOf, cropDistanceOf, nccCropMatch, nccScore, profileCorr, CROP_VERSION,
   cropRelationOf, pickCropKeeper, pickOriginal, smallCropMatch, textVariantMatch,

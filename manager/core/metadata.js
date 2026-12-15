@@ -43,6 +43,105 @@ let store = EMPTY();
 let filePath = '';
 let writeChain = Promise.resolve();
 
+/* ---------------- 变更历史（追加写，按大小轮转） ---------------- */
+
+const HISTORY_KEEP_BYTES = 8 * 1024 * 1024;
+let historyChain = Promise.resolve();
+let historySeq = 0;
+
+function historyFile(suffix = '') {
+  return path.join(path.dirname(filePath), `metadata-history.jsonl${suffix}`);
+}
+
+/** 历史快照只保留可编辑字段 + 路径/时间，不记录内部结构 */
+function summarizeEntry(entry) {
+  if (!entry) return null;
+  const out = {};
+  for (const field of FIELDS) {
+    if (field === 'tags') {
+      if (Array.isArray(entry.tags) && entry.tags.length) out.tags = [...entry.tags];
+    } else if (entry[field]) {
+      out[field] = entry[field];
+    }
+  }
+  if (entry.lastPath) out.lastPath = entry.lastPath;
+  if (entry.updatedAt) out.updatedAt = entry.updatedAt;
+  return out;
+}
+
+/** 记录一条变更；只有字段真的变化时才写，避免路径/时间变动刷历史 */
+function recordChange(md5, op, before, after, extra = {}) {
+  if (!filePath || !md5) return;
+  const b = summarizeEntry(before);
+  const a = summarizeEntry(after);
+  const sameFields = FIELDS.every((field) => JSON.stringify(b && b[field]) === JSON.stringify(a && a[field]));
+  if (sameFields && b && a) return;
+  const record = {
+    id: `${Date.now()}-${++historySeq}`,
+    ts: new Date().toISOString(),
+    md5, op, before: b, after: a, ...extra
+  };
+  const line = JSON.stringify(record) + '\n';
+  historyChain = historyChain.then(async () => {
+    const file = historyFile();
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.appendFile(file, line, 'utf8');
+    const st = await fsp.stat(file).catch(() => null);
+    if (st && st.size > HISTORY_KEEP_BYTES) {
+      await fsp.rm(historyFile('.1'), { force: true }).catch(() => {});
+      await fsp.rename(file, historyFile('.1')).catch(() => {});
+    }
+  }).catch((e) => console.error('[标注] 写历史失败：', e.message));
+}
+
+async function readHistoryLines() {
+  const out = [];
+  for (const file of [historyFile('.1'), historyFile()]) {
+    let raw = '';
+    try { raw = await fsp.readFile(file, 'utf8'); } catch (e) { continue; }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try { out.push(JSON.parse(line)); } catch (e) { /* 跳过损坏行 */ }
+    }
+  }
+  return out;
+}
+
+/** 某张图片的最近 N 条变更（新的在前） */
+async function historyOf(md5, limit = 50) {
+  if (!md5) return [];
+  const all = await readHistoryLines();
+  return all.filter((r) => r.md5 === md5).slice(-limit).reverse();
+}
+
+/** 最近被删除（或清空）的标注，按 md5 取最后状态 */
+async function deletedEntries(limit = 30) {
+  const all = await readHistoryLines();
+  const last = new Map();
+  for (const r of all) last.set(r.md5, r);
+  return [...last.values()]
+    .filter((r) => (!r.after || !Object.keys(r.after).length) && r.before && Object.keys(r.before).length)
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+    .slice(0, limit);
+}
+
+/** 把一条历史快照恢复为当前标注（snapshot 为空表示删除） */
+function replaceEntry(md5, snapshot, opts = {}) {
+  if (!md5) return null;
+  const before = store.entries[md5] || null;
+  if (!snapshot || !Object.keys(snapshot).length) {
+    delete store.entries[md5];
+  } else {
+    const entry = { ...snapshot };
+    if (Array.isArray(entry.tags)) entry.tags = normalizeTags(entry.tags);
+    entry.updatedAt = new Date().toISOString();
+    store.entries[md5] = entry;
+  }
+  const after = store.entries[md5] || null;
+  recordChange(md5, opts.op || 'restore', before, after, { restoredFrom: opts.ts || '' });
+  return after;
+}
+
 function text(v, max) {
   if (v == null) return '';
   return String(v).replace(/\s+/g, ' ').trim().slice(0, max);
@@ -234,6 +333,7 @@ function brief(md5) {
 /** 更新一条标注（md5 键）。patch 中空字符串会清除对应字段。 */
 function set(md5, patch, opts = {}) {
   if (!md5) return null;
+  const before = store.entries[md5] ? { ...store.entries[md5] } : null;
   const entry = { ...(store.entries[md5] || {}) };
   const clean = normalizePatch(patch);
   for (const [field, value] of Object.entries(clean)) {
@@ -245,9 +345,11 @@ function set(md5, patch, opts = {}) {
   if (opts.touch !== false && Object.keys(clean).length) entry.updatedAt = new Date().toISOString();
   if (isEmpty(entry)) {
     delete store.entries[md5];
+    recordChange(md5, 'set', before, null, { source: opts.source || '' });
     return null;
   }
   store.entries[md5] = entry;
+  recordChange(md5, 'set', before, entry, { source: opts.source || '' });
   return entry;
 }
 
@@ -259,12 +361,15 @@ function copy(oldMd5, newMd5, opts = {}) {
   const entry = { ...old, updatedAt: new Date().toISOString() };
   store.entries[newMd5] = entry;
   if (opts.removeOld) delete store.entries[oldMd5];
+  recordChange(newMd5, 'copy', null, entry, { from: oldMd5 });
   return entry;
 }
 
 function remove(md5) {
   if (md5 && store.entries[md5]) {
+    const before = { ...store.entries[md5] };
     delete store.entries[md5];
+    recordChange(md5, 'remove', before, null, {});
     return true;
   }
   return false;
@@ -276,11 +381,13 @@ function renameTag(from, to) {
   const t = text(to, 40);
   if (!f) return 0;
   let changed = 0;
-  for (const entry of Object.values(store.entries)) {
+  for (const [md5, entry] of Object.entries(store.entries)) {
     if (!Array.isArray(entry.tags) || !entry.tags.includes(f)) continue;
+    const before = { ...entry, tags: [...entry.tags] };
     const next = [...new Set(entry.tags.map((x) => (x === f ? t : x)).filter(Boolean))].slice(0, 30);
     if (next.length) entry.tags = next; else delete entry.tags;
     entry.updatedAt = new Date().toISOString();
+    recordChange(md5, 'tag-rename', before, entry, { from: f, to: t });
     changed += 1;
   }
   return changed;
@@ -306,6 +413,7 @@ function mergeInto(targetMd5, sourceMd5) {
   if (!targetMd5 || !sourceMd5 || targetMd5 === sourceMd5) return false;
   const src = store.entries[sourceMd5];
   if (!src) return false;
+  const beforeEntry = store.entries[targetMd5] ? { ...store.entries[targetMd5] } : null;
   const dst = { ...(store.entries[targetMd5] || {}) };
   const before = JSON.stringify(dst);
 
@@ -327,6 +435,7 @@ function mergeInto(targetMd5, sourceMd5) {
   if (JSON.stringify(dst) === before) return false;
   dst.updatedAt = new Date().toISOString();
   store.entries[targetMd5] = dst;
+  recordChange(targetMd5, 'merge', beforeEntry, dst, { from: sourceMd5 });
   return true;
 }
 
@@ -396,7 +505,7 @@ function recordUpload(index, results, opts = {}) {
       if (v && !existing[field]) patch[field] = v;
     }
     const before = JSON.stringify(store.entries[md5] || {});
-    if (Object.keys(patch).length) set(md5, patch, { lastPath: result.rel });
+    if (Object.keys(patch).length) set(md5, patch, { lastPath: result.rel, source: 'upload' });
     else if (store.entries[md5]) store.entries[md5].lastPath = result.rel;
     if (JSON.stringify(store.entries[md5] || {}) !== before) changed = true;  }
   return changed;
@@ -520,7 +629,7 @@ function importCsv(text, index, normalizeRel) {
     }
     if (!Object.keys(patch).length) continue;
     const before = JSON.stringify(get(md5) || {});
-    set(md5, patch, { lastPath: row.path || undefined });
+    set(md5, patch, { lastPath: row.path || undefined, source: 'csv' });
     if (JSON.stringify(get(md5) || {}) !== before) {
       updated += 1;
       if (FIELDS.some((f) => patch[f] === '')) cleared += 1;
@@ -543,6 +652,9 @@ module.exports = {
   mergeInto,
   renameTag,
   tagCounts,
+  historyOf,
+  deletedEntries,
+  replaceEntry,
   coverage,
   stats,
   recordUpload,

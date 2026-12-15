@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-15T18:18:13.546Z",
+  "updatedAt": "2026-12-15T18:20:34.186Z",
   "fields": [
     "author",
     "authorUrl",
@@ -3096,8 +3096,9 @@
       "platform": "sns-img-hw.xhscdn.com"
     },
     "wallpapers&illustration/heng/0693.png": {
+      "source": "https://www.bilibili.com/opus/1282022114088452098?spm_id_from=333.1387.0.0",
       "sourceUrl": "https://i0.hdslb.com/bfs/new_dyn/ef3ed776c49b9f9e3104f40ca02e7cee36081646.png",
-      "platform": "i0.hdslb.com"
+      "platform": "https://space.bilibili.com/36081646"
     },
     "wallpapers&illustration/shu/0008.png": {
       "author": "souci.",
