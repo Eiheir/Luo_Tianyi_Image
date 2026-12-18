@@ -148,6 +148,8 @@ function loadConfig() {
     ignoreFile: path.join(cacheDir, 'dedup-ignore.json'), // 查重手动忽略对（"疑似相似"但用户不想归组的图片对）
     dedupPairsFile: path.join(cacheDir, 'dedup-pairs.json'), // 查重正样本矩阵缓存（增量扫描复用）
     logDir: path.join(cacheDir, 'logs'),       // 错误日志
+    replaceDir: path.join(cacheDir, 'replace-history'),     // 图片替换的旧版本备份目录
+    replaceFile: path.join(cacheDir, 'replace-history.json'), // 图片替换历史记录（含备份映射）
     trashDir: path.join(DATA_ROOT, '.trash')   // 回收站（软删除，可恢复）
   };
 

@@ -417,6 +417,7 @@ function renderMaintenanceReport(rep, backups, deleted) {
     ? rows.map((b) => `<div class="maint-backup-row">
         <span class="name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
         <span class="muted">${fmtSize(b.size)} · ${maintTime(b.mtime)}</span>
+        <button class="btn small ghost" type="button" data-export="${escapeHtml(b.name)}">导出</button>
         <button class="btn small ghost" type="button" data-restore="${escapeHtml(b.name)}">恢复</button>
       </div>`).join('')
     : '<div class="muted" style="padding:16px 4px">还没有备份；每天首次写入元数据时会自动生成。</div>';
@@ -503,6 +504,16 @@ if ($('btnMaintPublish')) {
 }
 if ($('maintBackups')) {
   $('maintBackups').addEventListener('click', async (e) => {
+    // 单份元数据备份的导出是纯下载，不需要确认也不进入「处理中」流程
+    const dl = e.target.closest('[data-export]');
+    if (dl) {
+      const name = dl.dataset.export;
+      const a = document.createElement('a');
+      a.href = `/api/meta/backups/download?name=${encodeURIComponent(name)}`;
+      document.body.appendChild(a); a.click(); a.remove();
+      toast(`开始下载备份：${name}`, 'ok');
+      return;
+    }
     const btn = e.target.closest('[data-restore]');
     if (!btn) return;
     const name = btn.dataset.restore;
@@ -748,6 +759,42 @@ if ($('snapshotList')) {
     if (e.target.closest('[data-snap-full]')) return restoreSnapshotFull(pathValue);
   });
 }
+
+/* ---------------- 备份导出（ZIP 下载） ---------------- */
+
+async function exportBackup(withImages) {
+  if (withImages) {
+    const ok = await confirmDialog({
+      title: '导出完整备份',
+      message: '导出包含全部图片的完整备份？',
+      detail: '将打包当前图库图片（不含回收站）与本地标注、设置、规则等；体积可能较大，单包上限约 16GB / 6 万个文件（单个文件需小于 4GB），超出时请改用「创建完整快照」写入本机目录。',
+      okText: '开始导出',
+      danger: false
+    });
+    if (!ok) return;
+  }
+  const buttons = [$('btnBackupMeta'), $('btnBackupFull')].filter(Boolean);
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const job = await api('/api/maintenance/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ images: !!withImages })
+    });
+    const a = document.createElement('a');
+    a.href = `/api/maintenance/backup/export?id=${encodeURIComponent(job.id)}`;
+    document.body.appendChild(a); a.click(); a.remove();
+    const extra = withImages ? ` · ${job.imageFiles} 张图` : '';
+    toast(`开始下载备份：${job.fileName}（${job.count} 个文件 · ${fmtSize(job.totalBytes)}${extra}）`, 'ok');
+  } catch (e) {
+    toast(`导出备份失败：${e.message}`, 'err');
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+if ($('btnBackupMeta')) $('btnBackupMeta').addEventListener('click', () => exportBackup(false));
+if ($('btnBackupFull')) $('btnBackupFull').addEventListener('click', () => exportBackup(true));
 
 /* ---------------- 规则 / 自动化 ---------------- */
 
@@ -2212,7 +2259,7 @@ $('btnUpload').addEventListener('click', async () => {
   const total = pending.length;
   let done = 0, okN = 0, dupN = 0, failN = 0;
 
-  const opts = JSON.stringify({
+  const baseOpts = {
     category: $('optCategory').value,
     theme: $('optTheme').value,
     convert: $('optConvert').value,
@@ -2220,13 +2267,15 @@ $('btnUpload').addEventListener('click', async () => {
     onDuplicate: $('optDuplicate').value,
     stripMeta: $('optStripMeta').checked,
     linkType: state.linkType
-  });
+  };
+  const opts = JSON.stringify({ ...baseOpts, preflight: true });
+  const reviewRows = [];
 
   renderUploadProgress(0, total, 0, 0, 0);
   renderQueue();
 
-  // 3 路并发工作池：字节网络传输并行；服务端对"编号分配→落盘"持互斥锁，
-  // 不会撞号；停止按钮置 uploadStop 后各 worker 自然排空退出
+  // 3 路并发工作池：阶段一只做转换+比对，服务端按到达顺序处理；
+  // 疑似重复的文件暂不入库，待全部上传完成后统一弹窗交由用户裁决
   const CONCURRENCY = 3;
   let cursor = 0;
   const worker = async () => {
@@ -2239,17 +2288,19 @@ $('btnUpload').addEventListener('click', async () => {
       fd.append('files', it.file, it.file.name);
       try {
         const { results } = await api('/api/upload', { method: 'POST', body: fd });
-        it.done = true;
-        it.result = results[0] || { status: 'failed', error: '无结果' };
-        if (it.result.status === 'ok') okN += 1;
-        else if (it.result.status === 'duplicate') dupN += 1;
+        const r = results[0] || { status: 'failed', error: '无结果' };
+        it.result = r;
+        it.done = r.status !== 'pending-dup';
+        if (r.status === 'ok') okN += 1;
+        else if (r.status === 'duplicate') dupN += 1;
+        else if (r.status === 'pending-dup') reviewRows.push({ it, result: r });
         else failN += 1;
       } catch (e) {
         it.done = true;
         it.result = { status: 'failed', error: e.message };
         failN += 1;
       }
-      if (it.previewUrl && it.result && it.result.status !== 'failed') {
+      if (it.done && it.previewUrl && it.result && it.result.status !== 'failed') {
         URL.revokeObjectURL(it.previewUrl);
         it.previewUrl = '';
       }
@@ -2267,18 +2318,200 @@ $('btnUpload').addEventListener('click', async () => {
     if (state.uploadStop && done < total) {
       toast(`已停止：余下 ${total - done} 张未上传`, 'warn');
     } else {
-      toast(`上传完成：成功 ${okN} · 重复 ${dupN} · 失败 ${failN}`, failN ? 'warn' : 'ok');
+      toast(`预检完成：直接入库 ${okN} · 重复 ${dupN} · 失败 ${failN}${reviewRows.length ? ` · 待裁决 ${reviewRows.length}` : ''}`, 'info');
     }
+    // 疑似重复统一交给用户裁决：弹窗关闭/提交后才结束本次上传
+    if (reviewRows.length) await showUploadDupReview(reviewRows, baseOpts);
   } finally {
     state.uploading = false;
     $('btnStop').disabled = false;
     renderQueue();
     refreshGitStatus();
-    if ($('optAutoSync').checked && okN > 0) {
-      setTimeout(() => runGitSync(true), 400);
-    }
   }
 });
+
+/** 上传疑似重复裁决弹窗：按现有规则推荐保留项，用户可改；保留新图会占用库内图序号 */
+function showUploadDupReview(rows, baseOpts) {
+  return new Promise((resolve) => {
+    const body = $('uploadDupBody');
+    $('uploadDupMeta').textContent = `共 ${rows.length} 张待裁决`;
+    body.innerHTML = '';
+    rows.forEach((row, i) => {
+      const { it, result } = row;
+      const cand = result.similarCandidates || [];
+      const rec = result.recommend || {};
+      const reasonText = rec.reason === 'crop' ? '裁切组保留完整原图' : '横图 > 方图 > 竖图，同方向保留面积更大者';
+
+      // 默认选中：规则推荐新图 → 用新图占用第 0 张候选的序号；规则推荐库内图 → 保留那张
+      let defaultVal;
+      if (rec.isNew) defaultVal = 'new:0';
+      else {
+        const j = Math.max(0, cand.findIndex((c) => c.rel === rec.rel));
+        defaultVal = `lib:${j}`;
+      }
+      row._defaultVal = defaultVal;
+      const recName = rec.isNew ? '新上传的图片' : (cand.find((c) => c.rel === rec.rel) || {}).name || '库内图片';
+
+      const libHtml = cand.map((c, j) => `
+        <div class="udup-side" data-lib="${escapeHtml(c.rel)}">
+          <img loading="lazy" src="/api/thumb?p=${encodeURIComponent(c.rel)}&w=264" alt="${escapeHtml(c.name)}"
+               tabindex="0" role="button" title="点击查看大图（库内）" />
+          <div class="udup-opts">
+            <label><input type="radio" name="udup-${i}" value="lib:${j}" ${defaultVal === `lib:${j}` ? 'checked' : ''} /> 保留这张原图（放弃新图）</label>
+            <label><input type="radio" name="udup-${i}" value="new:${j}" ${defaultVal === `new:${j}` ? 'checked' : ''} /> 用新图占用这张序号</label>
+          </div>
+          <div class="name">${escapeHtml(c.name)}${rec.rel === c.rel && !rec.isNew ? ' <span class="tag ok">规则推荐</span>' : ''}</div>
+          <div class="muted">${c.via === 'crop' ? '局部裁切' : c.via === 'ncc' ? '裁切相似' : c.via === 'text' ? '同图异字' : '感知相似'} · ${c.distance}</div>
+        </div>`).join('');
+
+      const el = document.createElement('div');
+      el.className = 'udup-item';
+      el.dataset.review = String(i);
+      el.innerHTML = `
+        <div class="udup-head">
+          <span class="tag warn">待裁决</span>
+          <b>${escapeHtml(it.file.name)}</b>
+          <span class="muted">${result.w}×${result.h} · ${fmtSize(it.file.size)}</span>
+          <span class="flex-sp"></span>
+          <span class="muted">检测到 ${cand.length} 张疑似重复</span>
+        </div>
+        <div class="udup-recommend">规则推荐：<b>${escapeHtml(recName)}</b> <span class="muted">（${reasonText}；可点选项改）</span></div>
+        <div class="udup-cmp">
+          <div class="udup-side">
+            <img src="${it.previewUrl ? escapeHtml(it.previewUrl) : ''}" alt="新上传的图片" />
+            <div class="udup-opts">
+              <label><input type="radio" name="udup-${i}" value="all" ${defaultVal === 'all' ? 'checked' : ''} /> 都保留（新图另存新编号）</label>
+            </div>
+            <div class="name">新上传${rec.isNew ? ' <span class="tag ok">规则推荐</span>' : ''}</div>
+          </div>
+          ${libHtml}
+        </div>`;
+      // 库内图点击预览大图
+      el.querySelectorAll('.udup-side[data-lib] img').forEach((img) => {
+        const open = () => openLightbox(img.closest('.udup-side').dataset.lib, {
+          rows: cand.map((c) => ({ ...c, name: c.name }))
+        });
+        img.addEventListener('click', open);
+        img.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+        });
+      });
+      // 选中高亮：new:N 同时高亮新图与被占用序号的库内图
+      const syncSel = () => {
+        el.querySelectorAll('.udup-side').forEach((s) => s.classList.remove('selected-new', 'selected-lib'));
+        const val = (el.querySelector('input[type=radio]:checked') || {}).value || '';
+        if (val === 'all' || val.startsWith('new:')) el.querySelector('.udup-side:not([data-lib])')?.classList.add('selected-new');
+        if (val.startsWith('new:')) {
+          const j = Number(val.split(':')[1]);
+          el.querySelectorAll('.udup-side[data-lib]')[j]?.classList.add('selected-lib');
+        } else if (val.startsWith('lib:')) {
+          const j = Number(val.split(':')[1]);
+          el.querySelectorAll('.udup-side[data-lib]')[j]?.classList.add('selected-lib');
+        }
+      };
+      el.querySelectorAll('input[type=radio]').forEach((r) => r.addEventListener('change', syncSel));
+      body.appendChild(el);
+      syncSel();
+    });
+
+    let settled = false;
+    const finish = async (apply) => {
+      if (settled) return;
+      settled = true;
+      const btn = $('btnUploadDupApply');
+      btn.disabled = true;
+      btn.textContent = '处理中…';
+      try {
+        if (apply) {
+          const decisions = rows.map((row, i) => {
+            const el = body.querySelector(`[data-review="${i}"]`);
+            const val = el ? (el.querySelector('input[type=radio]:checked') || {}).value : (row._defaultVal || 'new:0');
+            const cand = row.result.similarCandidates || [];
+            const d = { token: row.result.pendingToken, decision: 'keepNew' };
+            if (val && val.startsWith('lib:')) {
+              // 保留库内这张原图：新图丢弃
+              const j = Number(val.split(':')[1]);
+              d.decision = 'keepExisting';
+              d.keepRel = cand[j] && cand[j].rel;
+            } else if (val === 'all') {
+              // 都保留：新图另存新编号，不占用库内序号
+              d.keepRel = '';
+            } else if (val && val.startsWith('new:')) {
+              // 保留新图：占用所选库内图的序号/路径（replace，链接不变）
+              const j = Number(val.split(':')[1]);
+              d.keepRel = cand[j] && cand[j].rel;
+            }
+            return d;
+          });
+          const r = await api('/api/upload/commit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decisions })
+          });
+          const okN = r.summary.ok;
+          const failN = r.summary.failed;
+          rows.forEach((row, i) => {
+            const d = decisions[i];
+            const cr = r.results.find((x) => x.token === d.token) || {};
+            if (cr.status === 'ok' || cr.status === 'replaced') {
+              row.it.done = true;
+              row.it.result = { ...row.result, status: 'ok',
+                rel: cr.rel, assignedName: cr.assignedName, url: cr.url || safeLinkOf(cr.rel),
+                notice: cr.status === 'replaced'
+                  ? `新图已占用 ${cr.assignedName} 的序号，链接不变；旧图可在替换历史回滚`
+                  : (cr.trashed ? `已按你的选择保留新图，${cr.trashed} 张库内图移入回收站` : '') };
+              if (row.it.previewUrl) { URL.revokeObjectURL(row.it.previewUrl); row.it.previewUrl = ''; }
+            } else if (cr.status === 'skipped') {
+              row.it.done = true;
+              row.it.result = { ...row.result, status: 'duplicate',
+                rel: d.keepRel, assignedName: d.keepRel ? d.keepRel.split('/').pop() : '',
+                notice: '已按你的选择保留库内图片，新上传的图已放弃' };
+              if (row.it.previewUrl) { URL.revokeObjectURL(row.it.previewUrl); row.it.previewUrl = ''; }
+            } else {
+              row.it.done = true;
+              row.it.result = { ...row.result, status: 'failed', error: cr.error || '提交失败' };
+            }
+          });
+          toast(`裁决完成：入库/替换 ${okN} 张${failN ? `，失败 ${failN} 张` : ''}`, failN ? 'warn' : 'ok');
+        } else {
+          const tokens = rows.map((r) => r.result.pendingToken).filter(Boolean);
+          if (tokens.length) await api('/api/upload/discard', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tokens })
+          }).catch(() => {});
+          rows.forEach((row) => {
+            row.it.done = true;
+            row.it.result = { ...row.result, status: 'failed', error: '用户放弃本次上传' };
+          });
+          toast('已放弃待裁决图片', 'info');
+        }
+        closeModal('uploadDupPanel', true, true);
+        renderQueue();
+        refreshLibrary();
+        refreshGitStatus();
+        resolve();
+      } catch (e) {
+        toast(`裁决提交失败：${e.message}`, 'err');
+        btn.disabled = false;
+        btn.textContent = '应用选择';
+        settled = false;
+      }
+    };
+    $('btnUploadDupApply').onclick = () => finish(true);
+    $('btnUploadDupKeepAll').onclick = () => finish(true); // 按各自当前选中（默认为规则推荐）一键应用
+    onModalClose('uploadDupPanel', () => finish(false));
+    openModal('uploadDupPanel', { skipHistory: true });
+  });
+}
+
+/** 入库后的链接（与后端 buildLink 同源，此处只用于队列展示） */
+function safeLinkOf(rel) {
+  try {
+    const cfg = state.cfg || {};
+    const base = `https://cdn.jsdelivr.net/gh/${cfg.repo && cfg.repo.owner}/${cfg.repo && cfg.repo.name}@${(cfg.repo && cfg.repo.branch) || 'main'}/${cfg.imageRoot || 'LTYpicture'}/`;
+    return base + rel.split('/').map(encodeURIComponent).join('/').replace(/%26/g, '&');
+  } catch (e) { return ''; }
+}
 
 /* ================================================================
  * 4. 图片库视图
@@ -2888,10 +3121,174 @@ async function ensureColors(rows) {
   }
 }
 
+/* ---------------- 搜索语法（支持多条件 AND、引号与排除） ----------------
+ * 可用键：
+ *   tag:标签  author:作者  platform:平台  source:来源/域名  dir:目录前缀  title:标题
+ *   size:>5mb  w:>=1920  h:>=1080（支持 > >= < <= = 与 b/kb/mb/gb 单位）
+ *   fmt:png（格式，jpeg 视作 jpg）  cat:heng|shu|avatar|emoticon|temporary
+ *   is:tagged|partial|untagged|no-author|no-source|no-tags|no-alt|no-platform
+ * 多个条件以空格分隔（同时满足）；任意条件前加 - 表示排除；值可用双引号包裹（支持空格与冒号）；
+ * 无法识别的 `键:值` 按普通关键词处理，避免误伤文件名里自带冒号的搜索。 */
+
+/** 把搜索框文本按空格切分为 token，同时保留双引号内的空格（支持 \" 转义） */
+function tokenizeSearch(input) {
+  const s = String(input || '');
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    let tok = '';
+    let quote = false;
+    while (i < s.length) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === '\\' && i + 1 < s.length) { tok += s[i + 1]; i += 2; continue; }
+        if (ch === '"') { quote = false; i++; continue; }
+        tok += ch; i++;
+      } else {
+        if (ch === '"') { quote = true; i++; continue; }
+        if (/\s/.test(ch)) break;
+        tok += ch; i++;
+      }
+    }
+    if (tok) tokens.push(tok);
+  }
+  return tokens;
+}
+
+/** 语法键集合：只有这些前缀会被当成条件，其余冒号内容按普通关键词搜索 */
+const SEARCH_SYNTAX_KEYS = new Set([
+  'tag', 'author', 'platform', 'source', 'dir', 'title',
+  'size', 'w', 'width', 'h', 'height',
+  'fmt', 'format', 'cat', 'category', 'is'
+]);
+
+/** 解析单个 token：{ negate, key, value }；命中语法键才有 key */
+function parseSearchToken(raw) {
+  let text = String(raw || '');
+  let negate = false;
+  if (text.startsWith('-') && text.length > 1) {
+    negate = true;
+    text = text.slice(1);
+  }
+  const m = /^([a-zA-Z]+):(.*)$/.exec(text);
+  if (m) {
+    const key = m[1].toLowerCase();
+    if (SEARCH_SYNTAX_KEYS.has(key)) {
+      return { negate, key, value: m[2].trim() };
+    }
+  }
+  return { negate, key: '', value: text };
+}
+
+/** 数值表达式比较（如 `>5mb`、`>=1920`、`=3`）；无单位时直接按数值比较 */
+function compareNumericExpr(actual, expr) {
+  const m = /^(>=|<=|>|<|=)?\s*([\d.]+)\s*(b|kb|mb|gb)?$/i.exec(String(expr || '').trim());
+  if (!m) return false;
+  let n = parseFloat(m[2]);
+  if (!Number.isFinite(n)) return false;
+  const unit = (m[3] || '').toLowerCase();
+  const mult = { b: 1, kb: 1024, mb: 1048576, gb: 1073741824 }[unit] || 1;
+  n *= mult;
+  const v = Number(actual) || 0;
+  switch (m[1] || '>=') {
+    case '>': return v > n;
+    case '>=': return v >= n;
+    case '<': return v < n;
+    case '<=': return v <= n;
+    case '=': return v === n;
+    default: return v >= n;
+  }
+}
+
+/** 从来源链接/来源说明中提取来源域名（去掉 www.），无法识别时返回空串 */
+function sourceHostOf(row) {
+  for (const raw of [row.sourceUrl, row.source]) {
+    if (!raw) continue;
+    const text = String(raw).trim();
+    try {
+      const u = new URL(text);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return u.hostname.toLowerCase().replace(/^www\./, '');
+      }
+    } catch (e) { /* 不是完整 URL，继续尝试从文本里匹配域名 */ }
+    const m = /(?:^|[/\s])((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/\s:?#]|$)/i.exec(text);
+    if (m) return m[1].toLowerCase().replace(/^www\./, '');
+  }
+  return '';
+}
+
+/** 判断单条图片记录是否命中一个已解析的搜索条件 */
+function rowMatchesSearchToken(r, parsed) {
+  const { negate, key, value } = parsed;
+  const val = String(value || '').toLowerCase();
+  // 语法键但值为空：视为无效条件直接忽略，避免 `-tag:` 意外匹配全部
+  if (key && !val) return true;
+  const rowTags = Array.isArray(state.tags[r.rel])
+    ? state.tags[r.rel]
+    : (Array.isArray(r.tags) ? r.tags : []);
+  const alt = String(state.alts[r.rel] || r.alt || '').toLowerCase();
+  let hit = false;
+
+  if (!key) {
+    const credit = [r.author, r.source, r.platform, r.license, r.title, r.description, r.note, r.originalName, r.sourceUrl]
+      .filter(Boolean).join(' ').toLowerCase();
+    hit = String(r.rel || '').toLowerCase().includes(val) ||
+      String(r.name || '').toLowerCase().includes(val) ||
+      alt.includes(val) || credit.includes(val) ||
+      rowTags.some((t) => String(t).toLowerCase().includes(val));
+  } else if (key === 'tag') {
+    hit = rowTags.some((t) => String(t).toLowerCase().includes(val));
+  } else if (key === 'author') {
+    hit = String(r.author || '').toLowerCase().includes(val);
+  } else if (key === 'platform') {
+    hit = String(r.platform || '').toLowerCase().includes(val);
+  } else if (key === 'source') {
+    const hay = `${r.source || ''} ${r.sourceUrl || ''} ${sourceHostOf(r)}`.toLowerCase();
+    hit = hay.includes(val);
+  } else if (key === 'title') {
+    hit = String(r.title || '').toLowerCase().includes(val);
+  } else if (key === 'dir') {
+    const dir = String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+    const rel = String(r.rel || '').toLowerCase();
+    hit = !!dir && (rel.startsWith(`${dir}/`) || rel === dir);
+  } else if (key === 'size') {
+    hit = compareNumericExpr(r.size, value);
+  } else if (key === 'w' || key === 'width') {
+    hit = compareNumericExpr(r.w, value);
+  } else if (key === 'h' || key === 'height') {
+    hit = compareNumericExpr(r.h, value);
+  } else if (key === 'fmt' || key === 'format') {
+    const normalize = (x) => (String(x || '').toLowerCase() === 'jpeg' ? 'jpg' : String(x || '').toLowerCase());
+    hit = normalize(val) === normalize(r.format);
+  } else if (key === 'cat' || key === 'category') {
+    hit = String(r.category || '').toLowerCase() === val ||
+      String(CAT_NAMES[r.category] || '').toLowerCase() === val;
+  } else if (key === 'is') {
+    if (val === 'tagged') hit = r.status === 'tagged';
+    else if (val === 'partial') hit = r.status === 'partial';
+    else if (val === 'untagged') hit = !r.status || r.status === 'empty';
+    else if (val === 'no-author') hit = !r.author;
+    else if (val === 'no-source') hit = !(r.source || r.sourceUrl);
+    else if (val === 'no-tags') hit = !rowTags.length;
+    else if (val === 'no-alt') hit = !(state.alts[r.rel] || r.alt);
+    else if (val === 'no-platform') hit = !r.platform;
+    else hit = false;
+  }
+  return negate ? !hit : hit;
+}
+
+/** 判断单条图片记录是否命中整段搜索词（多个 token 同时满足） */
+function rowMatchesSearch(r, keyword) {
+  const tokens = tokenizeSearch(keyword);
+  if (!tokens.length) return true;
+  return tokens.every((tok) => rowMatchesSearchToken(r, parseSearchToken(tok)));
+}
+
 /** 单张图是否命中当前筛选（ignoreMonth 供时间线统计各月数量时忽略月份条件） */
 function rowMatchesFilters(r, opts = {}) {
   const d = state.dir;
-  const kw = String(state.keyword || '').toLowerCase();
   if (d === '__other__') { if (r.category !== '其他') return false; }
   else if (d && !(r.rel === d || r.rel.startsWith(d + '/'))) return false;
   if (state.format !== 'all' && r.format !== state.format) return false;
@@ -2900,24 +3297,8 @@ function rowMatchesFilters(r, opts = {}) {
   if (state.metaFilter === 'tagged' && r.status !== 'tagged') return false;
   if (state.metaFilter === 'partial' && r.status !== 'partial') return false;
   if (state.metaFilter === 'untagged' && r.status && r.status !== 'empty') return false;
-  if (kw.startsWith('tag:')) {
-    const tag = kw.slice(4).trim();
-    if (!tag || !rowTags.some((t) => String(t).toLowerCase().includes(tag))) return false;
-  } else if (kw.startsWith('author:')) {
-    const a = kw.slice(7).trim();
-    if (!a || !String(r.author || '').toLowerCase().includes(a)) return false;
-  } else if (kw.startsWith('source:')) {
-    const s = kw.slice(7).trim();
-    if (!s || !String(r.source || '').toLowerCase().includes(s)) return false;
-  } else if (kw) {
-    const alt = String(state.alts[r.rel] || '').toLowerCase();
-    const credit = [r.author, r.source, r.platform, r.license, r.title, r.description, r.note, r.originalName, r.sourceUrl]
-      .filter(Boolean).join(' ').toLowerCase();
-    if (!r.rel.toLowerCase().includes(kw) && !r.name.toLowerCase().includes(kw)
-      && !alt.includes(kw) && !credit.includes(kw)) {
-      return false;
-    }
-  }
+  // 搜索框支持多条件语法（tag:/author:/size:/is: 等），空搜索词视为全部命中
+  if (state.keyword && !rowMatchesSearch(r, state.keyword)) return false;
   if (state.minSize && !(r.size >= state.minSize)) return false;
   if (state.minWidth && !((r.w || 0) >= state.minWidth)) return false;
   if (!opts.ignoreMonth && state.month && monthKeyOf(r.mtime) !== state.month) return false;
@@ -7042,6 +7423,9 @@ function openCellMenu(rel, cell, at = null) {
   };
   setItem('copy', multi ? `复制 ${n} 条链接` : '复制链接');
   setItem('preview', '查看大图');
+  // 找相似 / 替换图片只针对单张：多选时隐藏，避免误操作
+  setItem('similar', '在库内找相似…', multi);
+  setItem('replace', '替换图片…', multi);
   setItem('download', multi ? `打包下载 ${n} 张` : '下载原图');
   setItem('rotate', multi ? `旋转 ${n} 张…` : '旋转…');
   setItem('swap', multi ? '交换顺序…（仅单张）' : '交换顺序…', multi);
@@ -7174,6 +7558,13 @@ $('cellMenu').addEventListener('click', async (e) => {
       }
     } else if (btn.dataset.act === 'preview') {
       openLightbox(rel);
+    } else if (btn.dataset.act === 'similar') {
+      // 找相似 / 替换图片的界面由 features.js 提供，通过自定义事件解耦（app.js 不依赖新面板实现）
+      if (multi) toast('找相似只支持单张图片', 'warn');
+      else window.dispatchEvent(new CustomEvent('lti:find-similar', { detail: { rel } }));
+    } else if (btn.dataset.act === 'replace') {
+      if (multi) toast('替换图片只支持单张图片', 'warn');
+      else window.dispatchEvent(new CustomEvent('lti:replace-image', { detail: { rel } }));
     } else if (btn.dataset.act === 'dup') {
       await scanDuplicatesFor(rel);
     } else if (btn.dataset.act === 'source') {
@@ -7259,7 +7650,7 @@ $('btnSpeed').addEventListener('click', runSpeedTest);
 /* ---------- 操作历史 ---------- */
 const HISTORY_TYPES = {
   upload: '上传', trash: '回收站', restore: '恢复', purge: '彻底删除',
-  move: '移动', convert: '转换', rotate: '旋转', renumber: '规整', reorder: '排序',
+  move: '移动', convert: '转换', replace: '替换', rotate: '旋转', renumber: '规整', reorder: '排序',
   'rename-theme': '改名', sync: '同步',
   undo: '撤销', metadata: '标注', maintenance: '维护', settings: '设置'
 };

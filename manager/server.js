@@ -33,6 +33,9 @@ const organize = require('./core/organize');
 const settings = require('./core/settings');
 const history = require('./core/history');
 const zipstream = require('./core/zipstream');
+const replace = require('./core/replace');
+const health = require('./core/health');
+const backup = require('./core/backup');
 
 /* ---------------------------------------------------------------
  * 启动准备：配置、私有目录、索引
@@ -41,7 +44,7 @@ const cfg = loadConfig();
 
 /** 确保模块私有目录存在（全部位于 manager/.cache 与 manager/.trash，不碰图库） */
 async function ensureDirs() {
-  for (const dir of [cfg._paths.tmpDir, cfg._paths.thumbDir, cfg._paths.logDir, cfg._paths.trashDir, cfg._paths.localDir]) {
+  for (const dir of [cfg._paths.tmpDir, cfg._paths.thumbDir, cfg._paths.logDir, cfg._paths.trashDir, cfg._paths.localDir, uploader.pendingDir(cfg)]) {
     await fsp.mkdir(dir, { recursive: true });
   }
 }
@@ -319,6 +322,13 @@ async function handleUpload(req, res) {
   const files = req.files.map((f) => ({ tmpPath: f.path, originalName: Buffer.from(f.originalname, 'latin1').toString('utf8') }));
   // 注：multer 在部分环境下按 latin1 传输原始文件名，此处转回 utf8 保证中文名展示正常
 
+  if (opts.preflight) {
+    // 两阶段上传：只做转换+比对，不落盘；疑似重复时暂存字节等用户裁决
+    const { results, summary } = await withProcessLock(() => uploader.processBatch(cfg, index, files, opts));
+    ok(res, { results, summary, preflight: true });
+    return;
+  }
+
   const { results, summary } = await withProcessLock(() => uploader.processBatch(cfg, index, files, opts));
   await recordUploadMeta(results, opts);
   await history.record(cfg, 'upload',
@@ -328,6 +338,78 @@ async function handleUpload(req, res) {
 }
 
 app.post('/api/upload', wrap(uploadHandler));
+
+/* ---------- 两阶段上传的裁决提交 / 放弃 ---------- */
+app.post('/api/upload/commit', wrap(async (req, res) => {
+  await getIndex();
+  const { decisions } = req.body || {};
+  if (!Array.isArray(decisions) || decisions.length === 0) return fail(res, 400, '未指定裁决内容');
+  const results = [];
+  let okN = 0, failed = 0;
+  for (const d of decisions) {
+    const token = String((d && d.token) || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+    const decision = (d && d.decision) || 'keepNew';
+    const keepRel = d && d.keepRel ? normalizeRelInput(d.keepRel) : '';
+    const trashRels = Array.isArray(d && d.trashRels)
+      ? [...new Set(d.trashRels.map(normalizeRelInput).filter((rel) => rel && index.items[rel] && safeJoinImage(cfg, rel)))]
+      : [];
+    if (!/^[0-9a-f]{32}$/.test(token)) { results.push({ token, status: 'failed', error: '无效的裁决令牌' }); failed++; continue; }
+    try {
+      const r = await withProcessLock(async () => {
+        const committed = await uploader.commitPending(cfg, index, token, decision, keepRel);
+        // replace 路径会改动标注（metadata.copy），需在锁内持久化
+        if (committed.metaCopied) { await metadata.save(); schedulePublishPublic(); }
+        let trash = null;
+        const committedOk = committed.status === 'ok' || committed.status === 'replaced';
+        if (committedOk && trashRels.length) {
+          // 合并被清理图片的标注到保留图，再把旧图移入回收站（均可撤销）
+          const keepMd5 = index.items[committed.rel] && index.items[committed.rel].md5;
+          let metaMerged = 0;
+          for (const rel of trashRels) {
+            if (keepMd5 && metadata.mergeInto(keepMd5, (index.items[rel] || {}).md5)) metaMerged += 1;
+          }
+          if (metaMerged) { await metadata.save(); schedulePublishPublic(); }
+          trash = await storage.moveToTrash(cfg, trashRels);
+          for (const m of trash.moved) if (!m.error) dedup.deleteIndexItem(index, m.rel);
+          await dedup.saveIndex(cfg, index);
+          await dedup.pruneIgnorePairs(cfg, index);
+          if (trash.moved.some((m) => !m.error)) {
+            await history.record(cfg, 'trash', `上传裁决后清理 ${trashRels.length} 张疑似重复`, { batchId: trash.batchId });
+          }
+          committed.trashed = trash.moved.filter((m) => !m.error).length;
+          committed.trash = { batchId: trash.batchId };
+        }
+        return committed;
+      });
+      results.push({ token, ...r });
+      if (r.status === 'ok' || r.status === 'replaced') okN++; else failed++;
+    } catch (e) {
+      results.push({ token, status: 'failed', error: e.message });
+      failed++;
+    }
+  }
+  await history.record(cfg, 'upload', `上传裁决：完成 ${okN} 张，失败 ${failed} 张`, { via: 'web-commit', ok: okN, failed });
+  ok(res, { results, summary: { total: results.length, ok: okN, duplicate: 0, pendingDup: 0, failed } });
+}));
+
+app.post('/api/upload/discard', wrap(async (req, res) => {
+  const { tokens } = req.body || {};
+  if (!Array.isArray(tokens)) return fail(res, 400, '未指定要放弃的令牌');
+  const root = uploader.pendingDir(cfg);
+  let removed = 0;
+  for (const raw of tokens) {
+    const token = String(raw || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(token)) continue;
+    const names = await fsp.readdir(root).catch(() => []);
+    for (const name of names) {
+      if (path.basename(name, path.extname(name)) === token) {
+        await fsp.unlink(path.join(root, name)).catch(() => {});
+        removed++;
+      }
+    }
+  }
+  ok(res, { removed });
+}));
 
 /* ---------- 外部工具上传（PicGo / ShareX / 快捷指令） ----------
  * POST /api/external/upload（multipart，任意文件字段名）
@@ -1009,6 +1091,22 @@ app.get('/api/meta/backups', wrap(async (req, res) => {
   ok(res, { items: await metadata.listBackups(), keep: 30 });
 }));
 
+/** 导出某一份元数据备份（下载 JSON，文件名保持原样） */
+app.get('/api/meta/backups/download', wrap(async (req, res) => {
+  const name = String(req.query.name || '');
+  if (!/^metadata-(?:\d{4}-\d{2}-\d{2}|before-restore-[\w-]+)\.json$/.test(name)) {
+    return fail(res, 400, '非法备份文件名');
+  }
+  const file = path.join(cfg._paths.localDir, 'backups', name);
+  const st = await fsp.stat(file).catch(() => null);
+  if (!st || !st.isFile()) return fail(res, 404, '备份文件不存在');
+  const raw = await fsp.readFile(file);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+  res.setHeader('Content-Length', raw.length);
+  res.end(raw);
+}));
+
 /** 标签列表（数量降序） */
 app.get('/api/meta/tags', wrap(async (req, res) => {
   await getIndex();
@@ -1548,6 +1646,58 @@ app.post('/api/maintenance/snapshot/restore', wrap(async (req, res) => {
   ok(res, { jobId: job.id });
 }));
 
+/* ---------- 备份导出（浏览器下载 ZIP；目录结构兼容整库快照） ----------
+ * 两步走：POST 校验上限并生成一次性任务 → GET 按任务 id 流式下载（浏览器原生进度）。
+ * 元数据备份只含标注/设置/规则等小文件；完整备份额外带 index.json 与 images/**。
+ * 解压后的 LTY-snapshot-export-… 目录可直接填到上方快照备份目录做校验/恢复。 */
+const backupExportJobs = new Map(); // id → { entries, fileName, at }
+const BACKUP_EXPORT_TTL_MS = 10 * 60 * 1000;
+
+function pruneBackupExportJobs() {
+  for (const [id, job] of backupExportJobs) {
+    if (Date.now() - job.at > BACKUP_EXPORT_TTL_MS) backupExportJobs.delete(id);
+  }
+}
+
+app.post('/api/maintenance/backup/export', wrap(async (req, res) => {
+  await getIndex();
+  const withImages = !!(req.body && req.body.images);
+  let plan;
+  try {
+    plan = await backup.prepareBackup(cfg, index, { images: withImages });
+  } catch (e) {
+    return fail(res, 400, `准备备份失败：${e.message}`);
+  }
+  if (plan.entries.length > backup.MAX_ENTRIES) {
+    return fail(res, 400, `备份文件数过多（${plan.entries.length}），超过单包 ${backup.MAX_ENTRIES} 个文件上限；请改用「创建完整快照」写入本机目录`);
+  }
+  if (plan.totalBytes > backup.MAX_BYTES) {
+    return fail(res, 400, `备份体积过大（${storage.humanSize(plan.totalBytes)}），超过单包 ${storage.humanSize(backup.MAX_BYTES)} 上限；请改用「创建完整快照」写入本机目录`);
+  }
+  pruneBackupExportJobs();
+  const id = crypto.randomBytes(8).toString('hex');
+  backupExportJobs.set(id, { entries: plan.entries, fileName: plan.fileName, at: Date.now() });
+  ok(res, {
+    id,
+    fileName: plan.fileName,
+    rootName: plan.rootName,
+    count: plan.fileCount,
+    totalBytes: plan.totalBytes,
+    images: plan.images,
+    imageCount: plan.imageCount,
+    imageFiles: plan.imageFiles,
+    imageBytes: plan.imageBytes
+  });
+}));
+
+app.get('/api/maintenance/backup/export', wrap(async (req, res) => {
+  const id = String(req.query.id || '');
+  const job = backupExportJobs.get(id);
+  if (!job) return fail(res, 404, '导出任务不存在或已过期，请重新发起');
+  backupExportJobs.delete(id);
+  await zipstream.streamZip(res, job.entries, job.fileName);
+}));
+
 /* ---------- 自动规则（按目录/文件名/来源域名补标注） ---------- */
 
 const rulesFile = path.join(cfg._paths.localDir, 'rules.json');
@@ -1976,6 +2126,35 @@ app.get('/api/maintenance/report', wrap(async (req, res) => {
   });
 }));
 
+/* ---------- 全库健康体检（只读报告；重复扫描与链接体检由前端分别触发） ---------- */
+app.get('/api/maintenance/health', wrap(async (req, res) => {
+  await getIndex();
+  const report = await health.buildReport(cfg, index);
+  // Git 状态单独取，失败不影响其余体检项
+  let git = null;
+  if (cfg.git.enabled === false) {
+    git = { enabled: false };
+  } else {
+    try {
+      const st = await gitops.status(cfg);
+      git = {
+        enabled: true,
+        ok: !!st.ok,
+        error: st.error || '',
+        count: Number(st.count) || 0,
+        ahead: Number(st.ahead) || 0,
+        behind: Number(st.behind) || 0,
+        pendingPush: !!st.pendingPush,
+        branch: st.branch || '',
+        lastCommit: st.lastCommit || ''
+      };
+    } catch (e) {
+      git = { enabled: true, ok: false, error: e.message };
+    }
+  }
+  ok(res, { ...report, git });
+}));
+
 app.post('/api/maintenance/reindex', wrap(async (req, res) => {
   scanCache.promise = null;
   scanCache.at = 0;
@@ -2312,6 +2491,84 @@ app.post('/api/duplicates/scan-one', wrap(async (req, res) => {
   });
 }));
 
+/* ---------- 库内找相似：从一张图出发，查全库相似 / 同系列图片 ---------- */
+app.post('/api/similar', wrap(async (req, res) => {
+  await getIndex();
+  const rel = normalizeRelInput(req.body && req.body.rel);
+  if (!rel) return fail(res, 400, '缺少图片路径');
+  if (!safeJoinImage(cfg, rel)) return fail(res, 400, '非法路径');
+  const cached = index.items[rel];
+  if (!cached) return fail(res, 404, '图片不在图库索引中');
+
+  // 只刷新目标这一张的指纹（复用查重缓存），不做全库重扫
+  let fresh;
+  try {
+    fresh = await dedup.refreshItem(cfg, rel, cached, { needCrops: true });
+  } catch (e) {
+    return fail(res, 404, `无法读取图片：${e.message}`);
+  }
+  const changed = cached.mtime !== fresh.mtime || cached.size !== fresh.size ||
+    cached.md5 !== fresh.md5 || cached.dhash !== fresh.dhash ||
+    cached.cropVersion !== fresh.cropVersion;
+  if (changed) {
+    dedup.setIndexItem(index, rel, fresh);
+    await dedup.saveIndex(cfg, index);
+  }
+
+  // 相似阈值：前端可选严格/标准/宽松，限定在安全范围；缺省沿用查重设置
+  const rawThreshold = Number(req.body && req.body.threshold);
+  const threshold = Number.isFinite(rawThreshold)
+    ? Math.max(1, Math.min(24, Math.round(rawThreshold)))
+    : (Number(cfg.dedup.hammingThreshold) || 5);
+  const cropThreshold = Number(cfg.dedup.cropThreshold) || 5;
+
+  // 复用查重同一套判定（整图 dHash / 局部裁切 / NCC / 同图异字），放宽返回条数
+  const cmp = dedup.compareAgainstLibrary(index, fresh.md5, fresh.dhash, threshold, {
+    cfg, cropThreshold, item: fresh, limit: 60
+  });
+
+  /** 把路径补全为前端渲染所需的图片信息 */
+  const enrich = (item) => {
+    const it = index.items[item.rel] || {};
+    return {
+      ...item,
+      name: path.basename(item.rel),
+      w: Number(it.w) || 0,
+      h: Number(it.h) || 0,
+      size: Number(it.size) || 0,
+      sizeText: storage.humanSize(it.size),
+      mtime: Number(it.mtime) || 0,
+      category: storage.categoryOf(item.rel, cfg),
+      orientation: dedup.orientationOfItem({ rel: item.rel, ...it }, cfg)
+    };
+  };
+  const exact = (cmp.exact || [])
+    .filter((r) => r && r !== rel)
+    .map((r) => enrich({ rel: r, match: 'exact', via: 'md5', distance: 0, score: 1 }));
+  const similar = (cmp.similar || [])
+    .filter((x) => x && x.rel && x.rel !== rel)
+    .map((x) => enrich({ ...x, match: 'similar' }));
+
+  ok(res, {
+    target: {
+      rel,
+      name: path.basename(rel),
+      w: Number(fresh.w) || Number(cached.w) || 0,
+      h: Number(fresh.h) || Number(cached.h) || 0,
+      size: Number(fresh.size) || Number(cached.size) || 0,
+      sizeText: storage.humanSize(Number(fresh.size) || Number(cached.size)),
+      md5: fresh.md5 || '',
+      mtime: Number(fresh.mtime) || Number(cached.mtime) || 0,
+      category: storage.categoryOf(rel, cfg)
+    },
+    threshold,
+    cropThreshold,
+    exact,
+    similar,
+    total: exact.length + similar.length
+  });
+}));
+
 /* ---------- 查重手动忽略 ---------- */
 
 // 查看全部被忽略的图片（取消忽略管理界面用）
@@ -2430,6 +2687,93 @@ app.post('/api/convert', wrap(async (req, res) => {
     `批量转换 ${convOk} 张为 ${target.toUpperCase()}${replaceOriginal ? '（原图已入回收站）' : ''}`,
     { target, ok: convOk, skipped: results.filter((r) => r.skipped).length, failed: results.filter((r) => !r.ok).length });
   ok(res, { results });
+}));
+
+/* ---------- 图片原位替换（保持路径/编号/链接不变，旧图可回滚） ---------- */
+
+// 单文件上传中间件：字段名固定为 file，其余参数走表单字段（rel）
+const replaceMiddleware = multer({
+  storage: uploadDiskStorage,
+  limits: { files: 1, fileSize: uploadLimits.fileSize }
+}).single('file');
+
+function replaceHandler(req, res) {
+  return new Promise((resolve, reject) => {
+    replaceMiddleware(req, res, (err) => {
+      if (err) {
+        const msg = /LIMIT_FILE_SIZE/.test(err.code || '') ? `单个文件不能超过 ${cfg.upload.maxFileMB} MB`
+          : err.message;
+        fail(res, 400, msg);
+        return resolve();
+      }
+      handleReplace(req, res).then(resolve, reject);
+    });
+  });
+}
+
+async function handleReplace(req, res) {
+  const tmpPath = req.file && req.file.path;
+  try {
+    if (!req.file) return fail(res, 400, '未收到要替换的图片文件');
+    await getIndex();
+    const rel = normalizeRelInput(req.body && req.body.rel);
+    if (!rel) return fail(res, 400, '缺少要替换的图片路径');
+    if (!safeJoinImage(cfg, rel)) return fail(res, 400, '非法路径');
+    if (!index.items[rel]) return fail(res, 404, '图片不在图库索引中');
+
+    const buf = await fsp.readFile(tmpPath);
+    const quality = Number(req.body && req.body.quality) || cfg.upload.quality;
+    // 与上传/转换共用处理锁：避免替换写盘期间与索引持久化交错
+    const result = await withProcessLock(async () => {
+      const r = await replace.replaceImage(cfg, index, rel, buf, { quality });
+      await dedup.saveIndex(cfg, index);
+      return r;
+    });
+    if (result.metaCopied) {
+      await metadata.save();
+      schedulePublishPublic();
+    }
+    await history.record(cfg, 'replace',
+      `替换图片：${rel}（${storage.humanSize(result.oldSize)} → ${storage.humanSize(result.newSize)}）`,
+      { rel, backupId: result.backupId });
+    let url = '';
+    try { url = links.buildLink(cfg, rel, cfg.linkFormat); } catch (e) { /* 链接生成失败不影响替换结果 */ }
+    ok(res, { ...result, url });
+  } finally {
+    // 暂存文件无论成败都要清理，避免 manager/.cache/tmp 残留
+    if (tmpPath) await fsp.unlink(tmpPath).catch(() => {});
+  }
+}
+
+app.post('/api/replace', wrap(replaceHandler));
+
+/** 回滚到指定替换记录（省略 id 时回滚最近一次） */
+app.post('/api/replace/rollback', wrap(async (req, res) => {
+  await getIndex();
+  const rel = normalizeRelInput(req.body && req.body.rel);
+  if (!rel) return fail(res, 400, '缺少图片路径');
+  if (!safeJoinImage(cfg, rel)) return fail(res, 400, '非法路径');
+  const id = String((req.body && req.body.id) || '');
+  const result = await withProcessLock(async () => {
+    const r = await replace.rollbackReplace(cfg, index, rel, id);
+    await dedup.saveIndex(cfg, index);
+    return r;
+  });
+  if (result.metaCopied) {
+    await metadata.save();
+    schedulePublishPublic();
+  }
+  await history.record(cfg, 'replace', `回滚图片：${rel}`, { rel, backupId: result.backupId });
+  let url = '';
+  try { url = links.buildLink(cfg, rel, cfg.linkFormat); } catch (e) { /* 忽略链接生成失败 */ }
+  ok(res, { ...result, url });
+}));
+
+/** 某张图片的替换历史（新→旧） */
+app.get('/api/replace/history', wrap(async (req, res) => {
+  const rel = normalizeRelInput(req.query ? req.query.rel : '');
+  if (!rel) return fail(res, 400, '缺少图片路径');
+  ok(res, { rel, items: await replace.listHistory(cfg, rel) });
 }));
 
 /* ---------- 图片旋转（修正物理方向 + 可选自动归类） ---------- */
@@ -3516,6 +3860,12 @@ app.get(/^\/(?!api\/).*/, (req, res) => {
 (async () => {
   await ensureDirs();
   await cleanTmp(); // 清理上次异常退出可能遗留的上传暂存文件
+  uploader.cleanExpiredPending(cfg).catch((e) => logError('cleanPending', e));
+  // 运行期也定期清理过期待裁决文件（用户上传后一直不裁决时兜底，避免磁盘堆积）
+  const pendingSweep = setInterval(() => {
+    uploader.cleanExpiredPending(cfg).catch((e) => logError('cleanPending', e));
+  }, 60 * 60 * 1000);
+  pendingSweep.unref && pendingSweep.unref();
   await metadata.load(cfg); // 本地作者/出处标注（manager/.local/metadata.json）
   await loadRules(); // 自动规则（manager/.local/rules.json）
   await loadAutomation(); // 每日自动任务设置（manager/.local/automation.json）

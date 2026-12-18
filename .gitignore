@@ -13,3 +13,6 @@
 
 # ZCode 工作区元数据，不入库
 /.zcode/
+
+# Trae 编辑器 HTML 分享包（临时产物），不入库
+/.trae-html-share-packages/

@@ -2220,3 +2220,362 @@ test('MetaFill：只有主题子目录适合按目录套用', () => {
   assert.strictEqual(MetaFill.isThemeDir('wallpapers&illustration/avatar/0002.jpg'), false);
   assert.strictEqual(MetaFill.isThemeDir('emoticon/001.jpg'), false);
 });
+
+// ---------------- 7. 图片原位替换 ----------------
+const replaceMod = require('../core/replace');
+const metadataMod = require('../core/metadata');
+const healthMod = require('../core/health');
+
+/** 构造带私有缓存目录与标注文件的替换测试环境 */
+async function makeReplaceEnv() {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'lti-replace-test-'));
+  const cacheDir = path.join(root, '.cache');
+  const cfg = {
+    linkFormat: 'jsdelivr',
+    repo: { owner: 'Eiheir', name: 'Luo_Tianyi_Image', branch: 'main' },
+    classify: { ...DEFAULTS.classify },
+    naming: { padding: 4, emoticonPadding: 3, allowedExt: ['jpg', 'png', 'gif', 'bmp'] },
+    dedup: { ...DEFAULTS.dedup },
+    upload: { maxBatchFiles: 200, maxFileMB: 60, quality: 95 },
+    _paths: {
+      imageRoot: path.join(root, 'LTYpicture'),
+      cacheDir,
+      replaceDir: path.join(cacheDir, 'replace-history'),
+      replaceFile: path.join(cacheDir, 'replace-history.json'),
+      metaFile: path.join(root, '.local', 'metadata.json'),
+      thumbDir: path.join(cacheDir, 'thumbs'),
+      trashDir: path.join(root, '.trash')
+    }
+  };
+  return { root, cfg, index: { version: 2, items: {} } };
+}
+
+/** 用 sharp 生成纯色 PNG 字节 */
+async function makePng(width, height, rgb) {
+  const sharp = require('sharp');
+  return sharp({ create: { width, height, channels: 3, background: { r: rgb[0], g: rgb[1], b: rgb[2] } } }).png().toBuffer();
+}
+
+test('图片替换：路径不变、索引/标注迁移、历史可回滚', async () => {
+  const { root, cfg, index } = await makeReplaceEnv();
+  try {
+    await metadataMod.load(cfg); // 隔离的标注文件，避免影响真实数据
+    const rel = 'wallpapers&illustration/heng/0001.png';
+    const abs = path.join(cfg._paths.imageRoot, rel);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    const oldBuf = await makePng(200, 100, [200, 30, 30]);
+    await fsp.writeFile(abs, oldBuf);
+    const oldMd5 = dedup.md5Of(oldBuf);
+    dedup.setIndexItem(index, rel, { mtime: 1, size: oldBuf.length, w: 200, h: 100, md5: oldMd5, dhash: '' });
+    await metadataMod.load(cfg);
+    await metadataMod.set(oldMd5, { author: '老作者', source: '旧出处', tags: ['旧标签'] }, { lastPath: rel });
+    await metadataMod.save();
+
+    const newBuf = await makePng(320, 180, [20, 40, 220]);
+    const r = await replaceMod.replaceImage(cfg, index, rel, newBuf, { quality: 90 });
+    assert.strictEqual(r.rel, rel, '路径必须保持不变');
+    assert.strictEqual(r.oldMd5, oldMd5);
+    assert.ok(r.backupId, '应生成备份记录 id');
+    assert.strictEqual(index.items[rel].w, 320);
+    assert.strictEqual(index.items[rel].h, 180);
+    assert.strictEqual(index.items[rel].md5, r.newMd5);
+    assert.notDeepStrictEqual(await fsp.readFile(abs), oldBuf, '磁盘文件内容应已替换');
+    // 标注按内容 md5 迁移到新内容
+    assert.strictEqual(metadataMod.brief(r.newMd5).author, '老作者');
+    assert.deepStrictEqual(metadataMod.brief(r.newMd5).tags, ['旧标签']);
+
+    // 历史列表不暴露内部备份文件名
+    const hist = await replaceMod.listHistory(cfg, rel);
+    assert.strictEqual(hist.length, 1);
+    assert.strictEqual(hist[0].id, r.backupId);
+    assert.strictEqual(hist[0].backup, undefined);
+
+    // 回滚：字节精确恢复旧版本，并新增一条反向历史以便再切回
+    const rb = await replaceMod.rollbackReplace(cfg, index, rel);
+    assert.strictEqual(rb.newMd5, oldMd5);
+    assert.deepStrictEqual(await fsp.readFile(abs), oldBuf, '回滚后应恢复旧图片字节');
+    assert.strictEqual(index.items[rel].md5, oldMd5);
+    assert.strictEqual(index.items[rel].w, 200);
+    assert.strictEqual(index.items[rel].h, 100);
+    assert.strictEqual(metadataMod.brief(oldMd5).author, '老作者');
+    const hist2 = await replaceMod.listHistory(cfg, rel);
+    assert.strictEqual(hist2.length, 1, '旧记录消耗后保留新生成的反向历史');
+    assert.strictEqual(hist2[0].action, 'rollback');
+    assert.strictEqual(hist2[0].newMd5, oldMd5);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('图片替换：非法路径/不支持格式/非图片输入在动原文件前拒绝', async () => {
+  const { root, cfg, index } = await makeReplaceEnv();
+  try {
+    const rel = 'wallpapers&illustration/heng/0001.png';
+    const abs = path.join(cfg._paths.imageRoot, rel);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    const oldBuf = await makePng(120, 80, [10, 120, 60]);
+    await fsp.writeFile(abs, oldBuf);
+    dedup.setIndexItem(index, rel, { mtime: 1, size: oldBuf.length, w: 120, h: 80, md5: dedup.md5Of(oldBuf), dhash: '' });
+    const goodNew = await makePng(140, 90, [90, 20, 190]);
+
+    await assert.rejects(() => replaceMod.replaceImage(cfg, index, '../outside.png', goodNew), /非法路径/);
+    await assert.rejects(() => replaceMod.replaceImage(cfg, index, rel, Buffer.from('not-an-image')), /unsupported|Input|图像|格式|image/i);
+    assert.deepStrictEqual(await fsp.readFile(abs), oldBuf, '失败时原文件必须保持原样');
+    assert.strictEqual((await replaceMod.listHistory(cfg, rel)).length, 0, '失败不应产生历史记录');
+
+    // bmp 无法在原扩展名下重新编码：明确拒绝
+    const bmpRel = 'wallpapers&illustration/heng/0002.bmp';
+    const bmpAbs = path.join(cfg._paths.imageRoot, bmpRel);
+    const bmpBuf = Buffer.from('bm-old');
+    await fsp.writeFile(bmpAbs, bmpBuf);
+    dedup.setIndexItem(index, bmpRel, { mtime: 1, size: bmpBuf.length, w: 1, h: 1, md5: 'x', dhash: '' });
+    await assert.rejects(() => replaceMod.replaceImage(cfg, index, bmpRel, goodNew), /无法在保持扩展名不变/);
+    assert.deepStrictEqual(await fsp.readFile(bmpAbs), bmpBuf);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('健康体检：汇总索引缺口、标注缺口、大文件与回收站', async () => {
+  const { root, cfg, index } = await makeReplaceEnv();
+  try {
+    const rel1 = 'wallpapers&illustration/heng/0001.png';
+    const rel2 = 'wallpapers&illustration/shu/0001.png';
+    const rel3 = 'wallpapers&illustration/heng/0003.png';
+    const relTrash = 'wallpapers&illustration/heng/0004.png';
+    for (const rel of [rel1, rel2, rel3, relTrash]) {
+      const abs = path.join(cfg._paths.imageRoot, rel);
+      await fsp.mkdir(path.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs, Buffer.from('x'));
+    }
+    // 索引：rel1/rel2 已收录（rel2 伪造 4MB 触发大文件），9999 为索引里磁盘不存在的幽灵条目；rel3 故意不收录
+    dedup.setIndexItem(index, rel1, { mtime: 1, size: 100, w: 100, h: 100, md5: 'md5-one', dhash: '' });
+    dedup.setIndexItem(index, rel2, { mtime: 1, size: 4 * 1024 * 1024, w: 100, h: 200, md5: 'md5-two', dhash: '' });
+    dedup.setIndexItem(index, 'wallpapers&illustration/heng/9999.png', { mtime: 1, size: 10, w: 1, h: 1, md5: 'md5-ghost', dhash: '' });
+    // 标注：rel1 完整，其余为空
+    await metadataMod.load(cfg);
+    await metadataMod.set('md5-one', { author: '作者', source: '出处', tags: ['标签'], alt: '描述' }, { lastPath: rel1 });
+    await metadataMod.save();
+    // 回收站里放一个文件
+    const trash = await storage.moveToTrash(cfg, [relTrash]);
+    assert.strictEqual(trash.moved.filter((m) => !m.error).length, 1);
+
+    const report = await healthMod.buildReport(cfg, index);
+    assert.strictEqual(report.summary.images, 3);
+    assert.strictEqual(report.index.unindexed.count, 1, '磁盘有但索引无的文件应计为未收录');
+    assert.strictEqual(report.index.unindexed.items[0].rel, rel3);
+    assert.strictEqual(report.index.missing.count, 1, '索引有但磁盘无的条目应计为缺失');
+    assert.strictEqual(report.index.missing.items[0], 'wallpapers&illustration/heng/9999.png');
+    assert.strictEqual(report.big.count, 1);
+    assert.strictEqual(report.big.items[0].rel, rel2);
+    assert.strictEqual(report.meta.empty, 2, '只有 rel1 有完整标注');
+    assert.strictEqual(report.meta.noTags, 2);
+    assert.strictEqual(report.meta.noAlt, 2);
+    assert.strictEqual(report.trash.files, 1);
+    assert.strictEqual(report.trash.size, 1);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('库内找相似：compareAgainstLibrary 支持 limit 放宽返回条数', () => {
+  const items = {};
+  for (let i = 0; i < 10; i++) {
+    // 与目标 dHash 仅相差低位 1 位：距离 1，全部落入阈值 5
+    items[`wallpapers&illustration/heng/000${i}.png`] = {
+      md5: `md5-${i}`, dhash: '0000000000000000', w: 100, h: 100, size: 10
+    };
+  }
+  // compareAgainstLibrary 本身不剔除目标自身（由路由层过滤），这里只放 10 个候选
+  const index = { items };
+  const cmpDefault = dedup.compareAgainstLibrary(index, 'md5-x', '0000000000000000', 5);
+  assert.strictEqual(cmpDefault.similar.length, 8, '默认仍返回 8 条，保持上传前查重提示不变');
+  const cmpWide = dedup.compareAgainstLibrary(index, 'md5-x', '0000000000000000', 5, { limit: 50 });
+  assert.strictEqual(cmpWide.similar.length, 10, 'limit 放宽后应返回全部相似项');
+});
+
+/* ---------------- 备份导出 ---------------- */
+
+const backupMod = require('../core/backup');
+const zipstream = require('../core/zipstream');
+
+test('备份校验清单：按路径排序并跳过缺 md5 的条目', () => {
+  const checksums = backupMod.buildChecksums({
+    items: {
+      'wallpapers&illustration/shu/0002.png': { md5: 'bbb' },
+      'emoticon/流光/001.gif': { md5: 'aaa' },
+      'wallpapers&illustration/heng/0001.png': { size: 1 }
+    }
+  });
+  assert.deepStrictEqual(Object.keys(checksums), [
+    'emoticon/流光/001.gif',
+    'wallpapers&illustration/shu/0002.png'
+  ]);
+  assert.strictEqual(checksums['emoticon/流光/001.gif'], 'aaa');
+  assert.strictEqual(checksums['wallpapers&illustration/heng/0001.png'], undefined);
+});
+
+test('zipstream：支持内存缓冲区条目与文件条目混排', async () => {
+  const os = require('node:os');
+  const fsp = require('node:fs/promises');
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'lti-zip-test-'));
+  try {
+    const file = path.join(root, 'pic.bin');
+    await fsp.writeFile(file, Buffer.from([1, 2, 3, 4, 5]));
+    const chunks = [];
+    const headers = {};
+    const res = {
+      ended: false,
+      setHeader(k, v) { headers[k.toLowerCase()] = v; },
+      on() {},
+      write(buf) { chunks.push(Buffer.from(buf)); return true; },
+      end(buf) { if (buf) chunks.push(Buffer.from(buf)); this.ended = true; }
+    };
+    await zipstream.streamZip(res, [
+      { name: 'root/a.txt', data: Buffer.from('你好', 'utf8'), mtime: new Date('2026-01-02T03:04:05Z') },
+      { name: 'root/images/pic.bin', abs: file }
+    ], '备份.zip');
+    assert.ok(res.ended, '应调用 res.end 收尾');
+    assert.ok(/attachment/.test(headers['content-disposition']));
+    assert.ok(headers['content-disposition'].includes(encodeURIComponent('备份.zip')));
+    const zip = Buffer.concat(chunks);
+    assert.strictEqual(zip.readUInt32LE(0), 0x04034b50, '应以本地文件头开始');
+    const eocd = zip.length - 22;
+    assert.strictEqual(zip.readUInt32LE(eocd), 0x06054b50, '应以 EOCD 结尾');
+    assert.strictEqual(zip.readUInt16LE(eocd + 10), 2, '中央目录条目数应为 2');
+    assert.ok(zip.includes(Buffer.from('PK')), '应写入中央目录记录');
+    assert.ok(zip.includes(Buffer.from('root/a.txt')));
+    assert.ok(zip.includes(Buffer.from('root/images/pic.bin')));
+    assert.ok(zip.includes(Buffer.from('你好')));
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('备份导出：prepareBackup 生成元数据包与完整包（结构与快照兼容）', async () => {
+  const os = require('node:os');
+  const fsp = require('node:fs/promises');
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'lti-backup-test-'));
+  try {
+    const moduleRoot = path.join(root, 'manager');
+    const imageRoot = path.join(moduleRoot, 'LTYpicture');
+    const localDir = path.join(moduleRoot, '.local');
+    const cacheDir = path.join(moduleRoot, '.cache');
+    const cfg = {
+      imageRoot: 'LTYpicture',
+      _paths: {
+        moduleRoot,
+        imageRoot,
+        localDir,
+        cacheDir,
+        metaFile: path.join(localDir, 'metadata.json'),
+        indexFile: path.join(cacheDir, 'index.json'),
+        ignoreFile: path.join(cacheDir, 'dedup-ignore.json'),
+        logDir: path.join(cacheDir, 'logs')
+      }
+    };
+    const write = async (file, content) => {
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, content);
+    };
+    await write(cfg._paths.metaFile, JSON.stringify({ entries: { aa: { author: '作者' } } }));
+    await write(path.join(imageRoot, 'attribution.json'), '{"count":1,"images":{}}');
+    await write(cfg._paths.indexFile, '{"items":{}}');
+    await write(path.join(moduleRoot, 'config.json'), '{"port":3210}');
+    await write(path.join(moduleRoot, 'profiles.json'), '{"profiles":[]}');
+    await write(path.join(localDir, 'rules.json'), '[]');
+    await write(path.join(localDir, 'automation.json'), '{}');
+    await write(cfg._paths.ignoreFile, '[]');
+    await write(path.join(localDir, 'metadata-history.jsonl'), '{"op":"set"}\n');
+    await write(path.join(cfg._paths.logDir, 'history.jsonl'), '{"type":"upload"}\n');
+    await write(path.join(imageRoot, 'wallpapers&illustration/heng/0001.png'), Buffer.alloc(10, 1));
+    await write(path.join(imageRoot, 'emoticon/流光/001.gif'), Buffer.alloc(20, 2));
+    await write(path.join(imageRoot, '.DS_Store'), 'skip');
+    const index = {
+      items: {
+        'wallpapers&illustration/heng/0001.png': { md5: 'm1' },
+        'emoticon/流光/001.gif': { md5: 'm2' }
+      }
+    };
+    const now = new Date('2026-12-17T10:20:30Z');
+
+    const meta = await backupMod.prepareBackup(cfg, index, { images: false, now });
+    assert.match(meta.rootName, /^LTY-snapshot-export-/);
+    assert.ok(meta.fileName.endsWith('.zip'));
+    assert.strictEqual(meta.images, false);
+    assert.strictEqual(meta.imageFiles, 0);
+    const metaNames = meta.entries.map((e) => e.name.slice(meta.rootName.length + 1));
+    assert.ok(metaNames.includes('README.txt'));
+    assert.ok(metaNames.includes('manifest.json'));
+    assert.ok(metaNames.includes('snapshot.json'));
+    assert.ok(metaNames.includes('checksums.json'));
+    assert.ok(metaNames.includes('metadata.json'));
+    assert.ok(metaNames.includes('attribution.json'));
+    assert.ok(metaNames.includes('extras/config.json'));
+    assert.ok(metaNames.includes('extras/rules.json'));
+    assert.ok(metaNames.includes('extras/operation-history.jsonl'));
+    assert.ok(!metaNames.includes('index.json'), '元数据包不带大型索引');
+    assert.ok(!metaNames.some((n) => n.startsWith('images/')), '元数据包不含图片');
+    const metaSnap = JSON.parse(meta.entries.find((e) => e.name.endsWith('/snapshot.json')).data.toString('utf8'));
+    assert.strictEqual(metaSnap.images, false);
+    assert.strictEqual(metaSnap.metadata, true);
+    assert.strictEqual(metaSnap.files, 0);
+    const metaManifest = JSON.parse(meta.entries.find((e) => e.name.endsWith('/manifest.json')).data.toString('utf8'));
+    assert.strictEqual(metaManifest.format, 'lti-backup');
+    assert.strictEqual(metaManifest.images, false);
+    let metaBytes = 0;
+    for (const e of meta.entries) metaBytes += e.data ? e.data.length : (await fsp.stat(e.abs)).size;
+    assert.strictEqual(meta.totalBytes, metaBytes);
+
+    const full = await backupMod.prepareBackup(cfg, index, { images: true, now });
+    const fullNames = full.entries.map((e) => e.name.slice(full.rootName.length + 1));
+    assert.ok(fullNames.includes('index.json'));
+    assert.ok(fullNames.includes('images/wallpapers&illustration/heng/0001.png'));
+    assert.ok(fullNames.includes('images/emoticon/流光/001.gif'));
+    assert.ok(!fullNames.includes('images/attribution.json'), '公开标注不重复进 images');
+    assert.ok(!fullNames.some((n) => n.includes('.DS_Store')), '跳过系统垃圾文件');
+    assert.strictEqual(full.imageFiles, 2);
+    assert.strictEqual(full.imageBytes, 30);
+    const fullSnap = JSON.parse(full.entries.find((e) => e.name.endsWith('/snapshot.json')).data.toString('utf8'));
+    assert.strictEqual(fullSnap.images, true);
+    assert.strictEqual(fullSnap.files, 2);
+    assert.strictEqual(fullSnap.bytes, 30);
+    const checks = JSON.parse(full.entries.find((e) => e.name.endsWith('/checksums.json')).data.toString('utf8'));
+    assert.deepStrictEqual(checks, {
+      'emoticon/流光/001.gif': 'm2',
+      'wallpapers&illustration/heng/0001.png': 'm1'
+    });
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('zipstream：ZIP64 中央目录偏移与 EOCD 编码', () => {
+  const nameBuf = Buffer.from('big/file.bin', 'utf8');
+  const rec = zipstream._centralRecord({
+    nameBuf, time: 1, date: 2, crc: 3, size: 4, localOffset: 0x100000000
+  });
+  assert.strictEqual(rec.readUInt32LE(0), 0x02014b50);
+  assert.strictEqual(rec.readUInt16LE(4), 45, 'ZIP64 条目版本应为 45');
+  assert.strictEqual(rec.readUInt16LE(6), 45);
+  assert.strictEqual(rec.readUInt16LE(28), nameBuf.length);
+  assert.strictEqual(rec.readUInt16LE(30), 12, '应带 8 字节 ZIP64 偏移 extra');
+  assert.strictEqual(rec.readUInt32LE(42), 0xFFFFFFFF, '偏移字段应置为全 1 交由 extra 承载');
+  const extraAt = 46 + nameBuf.length;
+  assert.strictEqual(rec.readUInt16LE(extraAt), 0x0001);
+  assert.strictEqual(rec.readUInt16LE(extraAt + 2), 8);
+  assert.strictEqual(rec.readBigUInt64LE(extraAt + 4), 0x100000000n);
+
+  const cdStart = 0x100000800;
+  const end = zipstream._buildEndRecords({ count: 2, cdSize: 120, cdStart, zip64Offset: cdStart + 120 });
+  assert.strictEqual(end.length, 56 + 20 + 22, '应包含 ZIP64 EOCD + 定位器 + 标准 EOCD');
+  assert.strictEqual(end.readUInt32LE(0), 0x06064b50);
+  assert.strictEqual(end.readBigUInt64LE(4), 44n);
+  assert.strictEqual(end.readBigUInt64LE(24), 2n);
+  assert.strictEqual(end.readBigUInt64LE(48), BigInt(cdStart));
+  assert.strictEqual(end.readUInt32LE(56), 0x07064b50);
+  assert.strictEqual(end.readBigUInt64LE(64), BigInt(cdStart + 120));
+  assert.strictEqual(end.readUInt32LE(76), 0x06054b50);
+  assert.strictEqual(end.readUInt16LE(76 + 10), 2);
+  assert.strictEqual(end.readUInt32LE(76 + 16), 0xFFFFFFFF);
+});

@@ -303,7 +303,9 @@
             <div class="toolbar-row toolbar-filters">
               <label class="search-wrap toolbar-search">
                 <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
-                <input type="search" id="searchBox" class="search" placeholder="搜索文件名或目录…" aria-label="搜索文件名或目录" />
+                <input type="search" id="searchBox" class="search" placeholder="搜索文件名，支持 author: size: 等语法…" aria-label="搜索文件名、目录或按语法筛选" />
+                <!-- 搜索历史与语法提示下拉：由 features.js 动态填充 -->
+                <div class="search-history" id="searchHistory" hidden></div>
               </label>
               <select id="fmtFilter" class="mini-select" aria-label="按格式筛选"><option value="all">全部格式</option></select>
               <select id="sortSel" class="mini-select" aria-label="排序方式">
@@ -415,6 +417,9 @@
                   <button class="menu-item" id="btnTagManager" type="button" title="查看/重命名/合并标签，给选中图片批量加标签">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-filter"></use></svg><span>标签管理…</span>
                   </button>
+                  <button class="menu-item" id="btnMetaStats" type="button" title="统计作者、平台与来源分布，点击条目即可筛选图片">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>作者 / 平台 / 来源统计…</span>
+                  </button>
                   <button class="menu-item" id="btnMaintenance" type="button" title="索引 / 缓存 / 回收站 / 元数据备份与恢复">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-settings"></use></svg><span>维护中心…</span>
                   </button>
@@ -436,6 +441,9 @@
                   <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
                 </summary>
                 <div class="menu-pop">
+                  <button class="menu-item" id="btnHealth" type="button" title="体检：索引一致性、标注缺口、大文件、回收站、缩略图缓存与 Git 状态">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>健康体检…</span>
+                  </button>
                   <button class="menu-item" id="btnLinkCheck" type="button" title="检测选中图片的 CDN / Raw 链接是否可访问；未选择时检测当前筛选">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-external"></use></svg><span>链接体检</span>
                   </button>
@@ -580,6 +588,25 @@
         </button>
       </div>
       <div class="modal-body" id="dupBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：上传疑似重复裁决 ============ -->
+  <div class="modal" id="uploadDupPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="uploadDupTitle">
+      <div class="modal-head">
+        <h3 id="uploadDupTitle">上传疑似重复 · 请选择保留哪张 <span class="muted" id="uploadDupMeta"></span></h3>
+        <button class="icon-btn" data-close="uploadDupPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="uploadDupBody"></div>
+      <div class="modal-foot">
+        <span class="muted" id="uploadDupHint">按现有查重规则推荐保留项（裁切组保完整原图；其他横>方>竖、同方向保面积大者），你可改选。“用新图占用序号”会保持原文件名/链接不变，旧图进替换历史可回滚。</span>
+        <span class="flex-sp"></span>
+        <button class="btn small ghost" id="btnUploadDupKeepAll" type="button">按推荐一键应用</button>
+        <button class="btn primary" id="btnUploadDupApply" type="button">应用选择</button>
+      </div>
     </div>
   </div>
 
@@ -746,6 +773,35 @@
     </div>
   </div>
 
+  <!-- ============ 弹窗：作者 / 平台 / 来源统计 ============ -->
+  <div class="modal" id="metaStatsPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="metaStatsTitle">
+      <div class="modal-head">
+        <h3 id="metaStatsTitle">作者 / 平台 / 来源统计 <span class="muted" id="metaStatsMeta"></span></h3>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="metaStatsPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-stats-cards" id="metaStatsCards"></div>
+        <div class="meta-stats-tools">
+          <label class="search-wrap">
+            <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="metaStatsSearch" class="search" placeholder="筛选作者 / 平台 / 来源…" aria-label="筛选统计条目" />
+          </label>
+          <span class="muted" id="metaStatsHint">点击任意条目即可按该条件筛选图片</span>
+        </div>
+        <div class="meta-stats-grid" id="metaStatsGrid"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted">只统计已填写作者 / 平台 / 来源的图片；未填写的不出现在列表里。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="metaStatsPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ============ 弹窗：标注历史 ============ -->
   <div class="modal" id="metaHistoryPanel" hidden>
     <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="metaHistoryTitle">
@@ -890,6 +946,14 @@
           <button class="btn small ghost" id="btnSnapshotCancel" type="button">取消任务</button>
         </div>
         <div class="snapshot-list" id="snapshotList"></div>
+        <h4 class="maint-subtitle">备份导出</h4>
+        <div class="backup-export">
+          <div class="snapshot-controls">
+            <button class="btn small" id="btnBackupMeta" type="button" title="下载含标注、配置、规则与校验清单的 ZIP（不含图片）">导出标注与设置 (.zip)</button>
+            <button class="btn small ghost" id="btnBackupFull" type="button" title="下载含全部图片与本地数据的 ZIP（体积可能较大）">导出完整备份（含图片）</button>
+          </div>
+          <p class="muted backup-export-note" id="backupExportHint">导出包内顶层目录以 LTY-snapshot-export-… 开头，解压后仍可用「整库快照」校验或恢复；只包含当前有效数据，不含回收站与缓存。完整备份单包上限约 16GB / 6 万个文件（单个文件需小于 4GB）。</p>
+        </div>
         <h4 class="maint-subtitle">元数据备份</h4>
         <div class="maint-backups" id="maintBackups"></div>
         <h4 class="maint-subtitle">最近删除的标注</h4>
@@ -1039,6 +1103,78 @@
         </button>
       </div>
       <div class="modal-body" id="linkCheckBody"></div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：全库健康体检 ============ -->
+  <div class="modal" id="healthPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="healthTitle">
+      <div class="modal-head">
+        <h3 id="healthTitle">全库健康体检 <span class="muted" id="healthMeta"></span></h3>
+        <span class="flex-sp"></span>
+        <button class="btn small ghost" id="btnHealthRefresh" type="button">重新扫描</button>
+        <button class="icon-btn" data-close="healthPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="healthBody"></div>
+      <div class="modal-foot">
+        <span class="muted" id="healthHint">体检只读取本地数据，不会修改图库；各项修复/查看按钮才会执行对应操作。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="healthPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：库内找相似 ============ -->
+  <div class="modal" id="similarPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="similarTitle">
+      <div class="modal-head">
+        <h3 id="similarTitle">库内找相似 <span class="muted" id="similarMeta"></span></h3>
+        <span class="flex-sp"></span>
+        <button class="icon-btn" data-close="similarPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="similarBody"></div>
+      <div class="modal-foot">
+        <span class="muted" id="similarHint">复用查重指纹（感知哈希 / 裁切识别 / 同图异字）；点预览可查看大图。</span>
+        <span class="flex-sp"></span>
+        <button class="btn small ghost" id="btnSimilarCopy" type="button" disabled>复制结果链接</button>
+        <button class="btn ghost" data-close="similarPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 弹窗：替换图片 ============ -->
+  <div class="modal" id="replacePanel" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="replaceTitle">
+      <div class="modal-head">
+        <h3 id="replaceTitle">替换图片 <span class="muted" id="replaceMeta"></span></h3>
+        <button class="icon-btn" data-close="replacePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="replace-current" id="replaceCurrent"></div>
+        <label class="opt">
+          <span class="opt-label">选择新图片（覆盖原文件内容；路径、编号与链接保持不变）</span>
+          <input type="file" id="replaceFile" accept="image/*" />
+        </label>
+        <div class="callout">
+          <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg>
+          <span>新图会按原扩展名重新编码并剥离 EXIF；旧图先备份到替换历史，可随时回滚。动图不能替换为静态格式。</span>
+        </div>
+        <div class="form-msg" id="replaceMsg" hidden></div>
+        <h4 class="maint-subtitle">替换历史（可回滚）</h4>
+        <div class="replace-history" id="replaceHistory"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="replaceHint"></span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="replacePanel" type="button">取消</button>
+        <button class="btn primary" id="btnReplaceConfirm" type="button" disabled>开始替换</button>
+      </div>
     </div>
   </div>
 
@@ -1453,6 +1589,7 @@
             <option value="purge">彻底删除</option>
             <option value="move">移动</option>
             <option value="convert">转换</option>
+            <option value="replace">替换</option>
             <option value="rotate">旋转</option>
             <option value="renumber">规整</option>
             <option value="reorder">排序</option>
@@ -1518,8 +1655,10 @@
   <div class="ctx-menu" id="cellMenu" hidden role="menu">
     <button type="button" role="menuitem" data-act="copy">复制链接</button>
     <button type="button" role="menuitem" data-act="preview">查看大图</button>
+    <button type="button" role="menuitem" data-act="similar" title="在全库中查找与这张图相似的图片（仅单张）">在库内找相似…</button>
     <button type="button" role="menuitem" data-act="dup" title="只扫描这一张图片的完全重复与疑似相似项">查重这张…</button>
     <button type="button" role="menuitem" data-act="source" title="把图片上传到 IQDB 检索作者 / 出处">以图搜源…</button>
+    <button type="button" role="menuitem" data-act="replace" title="上传新版本覆盖这张图，路径与链接保持不变，原图可回滚（仅单张）">替换图片…</button>
     <button type="button" role="menuitem" data-act="download">下载原图</button>
     <button type="button" role="menuitem" data-act="rotate">旋转…</button>
     <button type="button" role="menuitem" data-act="swap">交换顺序…</button>
@@ -1550,6 +1689,8 @@
       <button class="lb-btn" id="lbDownload" type="button" title="下载原图" aria-label="下载原图"><svg class="icon"><use href="#i-download"></use></svg></button>
       <button class="lb-btn" id="lbOpen" type="button" title="在新标签打开原图" aria-label="在新标签打开原图"><svg class="icon"><use href="#i-external"></use></svg></button>
       <button class="lb-btn" id="lbInfoBtn" type="button" title="图片信息（I）" aria-label="图片信息"><svg class="icon"><use href="#i-info"></use></svg></button>
+      <button class="lb-btn" id="lbFindSimilar" type="button" title="在库内找相似图片" aria-label="在库内找相似图片">≈</button>
+      <button class="lb-btn" id="lbReplace" type="button" title="替换图片（保持路径与链接不变）" aria-label="替换图片"><svg class="icon"><use href="#i-upload"></use></svg></button>
       <button class="lb-btn" id="lbSimilar" type="button" title="单图查重：完全重复 + 疑似相似" aria-label="单图查重"><svg class="icon"><use href="#i-search"></use></svg></button>
       <button class="lb-btn" id="lbTag" type="button" title="编辑标签" aria-label="编辑标签">#</button>
       <button class="lb-btn" id="lbAlt" type="button" title="编辑 Alt 替代文本" aria-label="编辑 Alt 替代文本">Alt</button>

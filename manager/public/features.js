@@ -424,11 +424,12 @@
     $('btnBatchAltClear').addEventListener('click', () => clearBatchAlt().catch((e) => toast(e.message, 'err')));
   }
 
-  // 搜索框支持 tag:关键词
+  // 搜索框语法提示（具体解析在 app.js；聚焦搜索框可查看完整语法与最近搜索）
   const libHint = $('libHint');
-  if (libHint && !libHint.dataset.tagHint) {
-    libHint.dataset.tagHint = '1';
-    libHint.insertAdjacentHTML('beforeend', '；搜索框支持 <span class="tag-hint">tag:标签</span>，Alt 文本也会参与搜索');
+  if (libHint && !libHint.dataset.syntaxHint) {
+    libHint.dataset.syntaxHint = '1';
+    libHint.insertAdjacentHTML('beforeend',
+      '；搜索框支持多条件语法，如 <span class="tag-hint">tag:标签</span>、<span class="tag-hint">author:作者</span>、<span class="tag-hint">size:&gt;5mb</span>，多个条件用空格分隔（聚焦搜索框查看全部语法与最近搜索）');
   }
 
   /* ---------------- 筛选方案 ---------------- */
@@ -1816,5 +1817,856 @@
     const row = rel && metaRowOf(rel);
     if (row) openMetaPanel([row], '当前图片');
   });
+
+  /* ================================================================
+   * 新增功能一：全库健康体检
+   * ----------------------------------------------------------------
+   * 后端只读汇总索引/磁盘一致性、标注缺口、大文件、回收站、缩略图缓存与 Git 状态；
+   * 重复/相似扫描耗时较长，由本面板按需触发并复用现有 /api/duplicates/scan 缓存。
+   * ================================================================ */
+  const healthState = { data: null, dup: null, loading: false };
+
+  /** 生成健康体检顶部统计卡片 HTML（复用维护中心的卡片样式） */
+  function healthCard(label, value, sub = '') {
+    return `<div class="maint-card">
+      <div class="k">${escapeHtml(label)}</div>
+      <div class="v">${escapeHtml(String(value))}</div>
+      ${sub ? `<div class="s">${escapeHtml(sub)}</div>` : ''}
+    </div>`;
+  }
+
+  /** 把样例路径渲染成可点击预览的小按钮列表（最多显示前 6 个，其余折叠为计数） */
+  function healthSamples(items, labelOf) {
+    if (!items || !items.length) return '';
+    const shown = items.slice(0, 6);
+    const rest = items.length - shown.length;
+    return `<div class="health-samples">${shown.map((it) => {
+      const rel = typeof it === 'string' ? it : it.rel;
+      return `<button class="health-sample" type="button" data-health-preview="${escapeHtml(rel)}"
+        title="${escapeHtml(rel)}">${escapeHtml(labelOf ? labelOf(it) : rel)}</button>`;
+    }).join('')}${rest > 0 ? `<span class="muted">等共 ${items.length} 项</span>` : ''}</div>`;
+  }
+
+  /** 渲染健康体检报告 */
+  function renderHealthReport() {
+    const d = healthState.data;
+    if (!d) {
+      $('healthBody').innerHTML = '<div class="empty">暂无体检数据</div>';
+      return;
+    }
+    const s = d.summary;
+    const idxOk = s.unindexed === 0 && s.missing === 0;
+    const dup = healthState.dup;
+
+    let html = `<div class="maint-grid">
+      ${healthCard('图片总数', `${s.images} 张`, `总容量 ${fmtSize(s.totalSize)}`)}
+      ${healthCard('索引一致性', idxOk ? '正常' : '需处理', `磁盘 ${d.index.disk} · 索引 ${d.index.indexed} · 未收录 ${s.unindexed} · 缺失 ${s.missing}`)}
+      ${healthCard('完全未标注', `${s.emptyMeta} 张`, `缺作者 ${d.meta.noAuthor} · 缺出处 ${d.meta.noSource} · 缺标签 ${d.meta.noTags}`)}
+      ${healthCard(`大文件（≥${d.big.thresholdMB}MB）`, `${s.bigCount} 张`, `合计 ${fmtSize(s.bigSize)}`)}
+      ${healthCard('回收站', `${s.trashFiles} 个文件`, `${fmtSize(s.trashSize)}${s.expiredTrash ? ` · 过期 ${s.expiredTrash} 个` : ''}`)}
+      ${healthCard('缩略图缓存', fmtSize(d.thumbs.size), `${d.thumbs.files} 个文件`)}
+    </div>`;
+
+    // 1) 索引与磁盘一致性
+    html += `<div class="health-section">
+      <div class="health-head"><b>索引与磁盘一致性</b>
+        <span class="tag ${idxOk ? 'ok' : 'warn'}">${idxOk ? '正常' : '需处理'}</span></div>`;
+    if (!idxOk) {
+      if (s.unindexed) {
+        html += `<div class="health-row">
+          <div class="health-text">磁盘上有 ${s.unindexed} 张图片尚未收录进索引（可能是外部放入或尚未扫描到）：</div>
+          <button class="btn small" type="button" data-health-act="reindex">重建索引</button>
+        </div>${healthSamples(d.index.unindexed.items, (it) => `${it.rel.split('/').pop()} · ${fmtSize(it.size)}`)}`;
+      }
+      if (s.missing) {
+        html += `<div class="health-row">
+          <div class="health-text">索引里有 ${s.missing} 条记录但磁盘文件已不存在（可能被外部删除或移动）：</div>
+          <button class="btn small" type="button" data-health-act="reindex">重建索引</button>
+        </div>${healthSamples(d.index.missing.items)}`;
+      }
+    } else {
+      html += '<div class="health-row"><div class="health-text muted">磁盘文件与索引完全一致</div></div>';
+    }
+    html += '</div>';
+
+    // 2) 标注完整度
+    html += `<div class="health-section">
+      <div class="health-head"><b>标注完整度</b></div>
+      <div class="health-row">
+        <div class="health-text">缺作者 <b>${d.meta.noAuthor}</b> · 缺出处 <b>${d.meta.noSource}</b> · 缺标签 <b>${d.meta.noTags}</b> ·
+          缺描述 <b>${d.meta.noAlt}</b> · 完全未标注 <b>${d.meta.empty}</b></div>
+        <span class="flex-sp"></span>
+        ${d.meta.empty ? '<button class="btn small ghost" type="button" data-health-filter="untagged">只看未标注</button>' : ''}
+      </div>${healthSamples(d.meta.samples || [])}</div>`;
+
+    // 3) 重复与相似（按需触发全库扫描，结果复用既有查重缓存）
+    html += `<div class="health-section">
+      <div class="health-head"><b>重复与相似图片</b></div>
+      <div class="health-row">
+        <div class="health-text">${dup
+          ? `已扫描 ${dup.scanned} 张 · 完全重复 <b>${dup.exactGroups.length}</b> 组 · 相似 <b>${dup.similarGroups.length}</b> 组`
+          : '尚未扫描（首次可能需要几十秒，会建立裁切指纹）'}</div>
+        <span class="flex-sp"></span>
+        <button class="btn small" type="button" data-health-act="dup-scan" ${healthState.loading ? 'disabled' : ''}>${dup ? '重新扫描' : '开始扫描'}</button>
+        ${dup && (dup.exactGroups.length || dup.similarGroups.length)
+          ? '<button class="btn small ghost" type="button" data-health-act="dup-open">查看详细结果</button>' : ''}
+      </div>
+    </div>`;
+
+    // 4) 大文件与可优化格式
+    html += `<div class="health-section">
+      <div class="health-head"><b>大文件与可优化格式</b></div>
+      <div class="health-row">
+        <div class="health-text">≥${d.big.thresholdMB}MB：<b>${d.big.count}</b> 张（${fmtSize(d.big.size)}）；
+          JPG/PNG 等可转 WebP/AVIF：<b>${d.optimizable.count}</b> 张（${fmtSize(d.optimizable.size)}）</div>
+        <span class="flex-sp"></span>
+        <button class="btn small ghost" type="button" data-health-filter="sizeDesc">按体积排序查看</button>
+      </div>
+      ${healthSamples(d.big.items.slice(0, 8), (it) => `${it.rel.split('/').pop()} · ${fmtSize(it.size)}`)}
+    </div>`;
+
+    // 5) 回收站
+    html += `<div class="health-section">
+      <div class="health-head"><b>回收站</b></div>
+      <div class="health-row">
+        <div class="health-text">${d.trash.batches} 个批次 · ${d.trash.files} 个文件 · ${fmtSize(d.trash.size)}${d.trash.expiredFiles
+          ? ` · 已过期 ${d.trash.expiredFiles} 个（保留 ${d.trash.retentionDays} 天，启动或清理时自动清除）`
+          : `（保留 ${d.trash.retentionDays} 天）`}</div>
+        <span class="flex-sp"></span>
+        ${d.trash.files ? '<button class="btn small ghost" type="button" data-health-act="open-trash">打开回收站</button>' : ''}
+      </div>
+    </div>`;
+
+    // 6) 缩略图缓存
+    html += `<div class="health-section">
+      <div class="health-head"><b>缩略图缓存</b></div>
+      <div class="health-row">
+        <div class="health-text">${d.thumbs.files} 个缓存文件 · ${fmtSize(d.thumbs.size)}</div>
+        <span class="flex-sp"></span>
+        <button class="btn small ghost" type="button" data-health-act="clean-thumbs">清理 30 天前缓存</button>
+      </div>
+    </div>`;
+
+    // 7) Git 同步状态
+    const g = d.git;
+    if (g) {
+      let gText;
+      if (g.enabled === false) gText = '同步功能已在配置中关闭';
+      else if (!g.ok) gText = `读取失败：${g.error || '未知错误'}`;
+      else {
+        gText = `待提交 ${g.count} 项 · 待推送 ${g.ahead} 个提交 · 落后远端 ${g.behind}` +
+          `${g.lastCommit ? ` · 最近提交：${g.lastCommit}` : ''}`;
+      }
+      html += `<div class="health-section">
+        <div class="health-head"><b>Git 同步状态</b>
+          ${g.ok ? `<span class="tag ${g.count || g.ahead || g.behind ? 'warn' : 'ok'}">${g.count || g.ahead || g.behind ? '有待同步' : '已同步'}</span>` : ''}</div>
+        <div class="health-row">
+          <div class="health-text">${escapeHtml(gText)}</div>
+          <span class="flex-sp"></span>
+          ${g.enabled !== false && g.ok ? '<button class="btn small ghost" type="button" data-health-act="open-git">打开同步</button>' : ''}
+        </div>
+      </div>`;
+    }
+
+    $('healthBody').innerHTML = html;
+  }
+
+  /** 加载健康体检报告 */
+  async function loadHealthReport() {
+    healthState.loading = true;
+    healthState.dup = null;
+    $('healthMeta').textContent = '扫描中…';
+    $('healthBody').innerHTML = `<div class="empty">
+      <div class="skeleton" style="width:42px;height:42px;border-radius:50%"></div>
+      <div>正在汇总本地数据…</div></div>`;
+    try {
+      const d = await api('/api/maintenance/health', { timeoutMs: 120000 });
+      healthState.data = d;
+      $('healthMeta').textContent = `${d.summary.images} 张 · ${fmtTime(d.generatedAt)}`;
+      renderHealthReport();
+    } catch (e) {
+      $('healthMeta').textContent = '';
+      $('healthBody').innerHTML = `<div class="empty">体检失败：${escapeHtml(e.message)}</div>`;
+    } finally {
+      healthState.loading = false;
+    }
+  }
+
+  async function openHealthPanel() {
+    if (!state.libAll.length) {
+      try { await refreshLibrary(); } catch (e) { /* 加载失败也能体检，继续 */ }
+    }
+    openModal('healthPanel');
+    await loadHealthReport();
+  }
+
+  if ($('btnHealth')) $('btnHealth').addEventListener('click', () => openHealthPanel());
+  if ($('btnHealthRefresh')) $('btnHealthRefresh').addEventListener('click', () => loadHealthReport());
+
+  if ($('healthBody')) {
+    $('healthBody').addEventListener('click', async (e) => {
+      // 样例文件名点击 → 灯箱预览
+      const previewBtn = e.target.closest('[data-health-preview]');
+      if (previewBtn) {
+        openLightbox(previewBtn.dataset.healthPreview);
+        return;
+      }
+      // 跳转到图片库并按对应条件筛选
+      const filterBtn = e.target.closest('[data-health-filter]');
+      if (filterBtn) {
+        const kind = filterBtn.dataset.healthFilter;
+        closeModal('healthPanel', true);
+        switchView('library');
+        if (kind === 'untagged') {
+          state.metaFilter = 'untagged';
+          state.month = '';
+        } else if (kind === 'sizeDesc') {
+          state.sort = 'sizeDesc';
+        }
+        updateFilterControls();
+        applyFilters();
+        window.scrollTo(0, 0);
+        return;
+      }
+      const actBtn = e.target.closest('[data-health-act]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.healthAct;
+
+      if (act === 'reindex') {
+        actBtn.disabled = true;
+        try {
+          const r = await api('/api/maintenance/reindex', { method: 'POST' });
+          toast(`索引已重建：${r.images} 张`, 'ok');
+          await refreshLibrary();
+          await loadHealthReport();
+        } catch (err) { toast(`重建失败：${err.message}`, 'err'); actBtn.disabled = false; }
+      } else if (act === 'clean-thumbs') {
+        const ok = await confirmDialog({
+          title: '清理缩略图缓存',
+          message: '删除超过 30 天的缩略图缓存？',
+          detail: '只清理模块私有缓存目录，不会影响图库图片；再次预览时按需自动重建。',
+          okText: '清理', danger: false
+        });
+        if (!ok) return;
+        actBtn.disabled = true;
+        try {
+          const r = await api('/api/maintenance/clean-thumbs', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 30 })
+          });
+          toast(`已清理 ${r.removed} 个过期缓存文件`, 'ok');
+          await loadHealthReport();
+        } catch (err) { toast(`清理失败：${err.message}`, 'err'); actBtn.disabled = false; }
+      } else if (act === 'open-trash') {
+        closeModal('healthPanel', true);
+        if ($('btnTrash')) $('btnTrash').click();
+      } else if (act === 'dup-scan') {
+        healthState.loading = true;
+        actBtn.disabled = true;
+        actBtn.textContent = '扫描中…';
+        try {
+          const r = await api('/api/duplicates/scan', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deep: true }), timeoutMs: 10 * 60 * 1000
+          });
+          healthState.dup = r;
+          healthState.loading = false;
+          renderHealthReport();
+          toast(`重复扫描完成：完全重复 ${r.exactGroups.length} 组 · 相似 ${r.similarGroups.length} 组`, 'ok');
+          await refreshLibrary();
+        } catch (err) {
+          healthState.loading = false;
+          toast(`扫描失败：${err.message}`, 'err');
+          renderHealthReport();
+        }
+      } else if (act === 'dup-open') {
+        closeModal('healthPanel', true);
+        if ($('btnDupScan')) $('btnDupScan').click();
+      } else if (act === 'open-git') {
+        closeModal('healthPanel', true);
+        if ($('btnGitSync')) $('btnGitSync').click();
+      }
+    });
+  }
+
+  /* ================================================================
+   * 新增功能二：库内找相似
+   * ----------------------------------------------------------------
+   * 从一张图出发，调用 /api/similar 在全库比对（复用查重同一套指纹与判定），
+   * 结果按「完全相同 / 相似图片」展示，支持阈值切换与一键复制链接。
+   * ================================================================ */
+  let similarState = { rel: '', threshold: 5, target: null, rows: [], cropThreshold: 5 };
+
+  /** 阈值预设下拉：严格 / 标准 / 宽松 / 很宽松，当前值不在预设里时追加一项 */
+  function similarThresholdOptions(sel) {
+    const list = [[3, '严格（≤3）'], [5, '标准（≤5）'], [8, '宽松（≤8）'], [12, '很宽松（≤12）']];
+    if (!list.some(([v]) => v === sel)) list.push([sel, `自定义（≤${sel}）`]);
+    return list.sort((a, b) => a[0] - b[0])
+      .map(([v, label]) => `<option value="${v}" ${v === sel ? 'selected' : ''}>${label}</option>`).join('');
+  }
+
+  /** 把后端返回的匹配方式翻译成中文标签 */
+  function similarViaLabel(item) {
+    if (item.match === 'exact' || item.via === 'md5') return '完全相同';
+    if (item.via === 'dhash') return `感知相似 · 距离 ${item.distance}`;
+    if (item.via === 'crop') return `局部裁切 · 距离 ${item.distance}`;
+    if (item.via === 'text') return '同图异字 / 局部覆盖';
+    if (item.via === 'ncc') return '裁切 / 缩放匹配';
+    return '相似';
+  }
+
+  function renderSimilarPanel() {
+    const t = similarState.target;
+    if (!t) { $('similarBody').innerHTML = '<div class="empty">未获取到目标图片</div>'; return; }
+    const rows = similarState.rows || [];
+    $('similarMeta').textContent = `共 ${rows.length} 张结果`;
+    $('btnSimilarCopy').disabled = rows.length === 0;
+
+    // 目标图片信息 + 阈值选择
+    const targetHtml = `<div class="sim-target">
+      <img src="/api/thumb?p=${encodeURIComponent(t.rel)}&w=360&v=${Math.round(t.mtime || 0)}"
+        alt="${escapeHtml(t.name)}" />
+      <div class="sim-target-info">
+        <div class="sim-target-name">${escapeHtml(t.rel)}</div>
+        <div class="muted">${t.w && t.h ? `${t.w}×${t.h} · ` : ''}${escapeHtml(t.sizeText || '')}</div>
+        <div class="sim-toolbar">
+          <label>相似阈值
+            <select id="similarThreshold" class="mini-select">${similarThresholdOptions(similarState.threshold)}</select>
+          </label>
+          <span class="muted">阈值越小越严格</span>
+        </div>
+      </div>
+    </div>`;
+
+    if (!rows.length) {
+      $('similarBody').innerHTML = `${targetHtml}<div class="empty">没有找到与这张图相似的图片</div>`;
+      bindSimilarEvents();
+      return;
+    }
+
+    const groupHtml = (label, list, isExact) => list.length ? `<div class="dup-group">
+      <div class="dup-group-title"><span class="tag">${escapeHtml(label)}</span> ${list.length} 张</div>
+      <div class="dup-row">${list.map((it) => `
+        <div class="dup-item" data-rel="${escapeHtml(it.rel)}">
+          <img loading="lazy" src="/api/thumb?p=${encodeURIComponent(it.rel)}&w=264&v=${Math.round(it.mtime || 0)}"
+            alt="${escapeHtml(it.name)}" tabindex="0" role="button" title="点击预览大图" />
+          <div class="dup-item-actions"><span class="tag ${isExact ? 'ok' : 'dup'}">${escapeHtml(similarViaLabel(it))}</span></div>
+          <div class="name" title="${escapeHtml(it.rel)}">${escapeHtml(it.name)}</div>
+          <div class="muted">${it.w && it.h ? `${it.w}×${it.h} · ` : ''}${escapeHtml(it.sizeText || '')}</div>
+        </div>`).join('')}</div></div>` : '';
+
+    const exact = rows.filter((x) => x.match === 'exact');
+    const similar = rows.filter((x) => x.match !== 'exact');
+    $('similarBody').innerHTML = targetHtml +
+      groupHtml('完全相同（字节级相同）', exact, true) +
+      groupHtml('相似图片', similar, false);
+    bindSimilarEvents();
+  }
+
+  /** 绑定相似面板内图片预览与阈值切换（每次重绘后重新绑定） */
+  function bindSimilarEvents() {
+    const body = $('similarBody');
+    if (!body) return;
+    body.querySelectorAll('.dup-item img').forEach((img) => {
+      const item = img.closest('.dup-item');
+      const rows = similarState.rows.map((r) => ({ ...r, category: r.category || categoryOfRel(r.rel) }));
+      const open = () => openLightbox(item.dataset.rel, { rows });
+      img.addEventListener('click', open);
+      img.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      });
+    });
+    const sel = $('similarThreshold');
+    if (sel) {
+      sel.addEventListener('change', () => {
+        similarState.threshold = Number(sel.value) || 5;
+        loadSimilar();
+      });
+    }
+  }
+
+  async function loadSimilar() {
+    const { rel, threshold } = similarState;
+    if (!rel) return;
+    $('similarMeta').textContent = '比对中…';
+    $('btnSimilarCopy').disabled = true;
+    $('similarBody').innerHTML = `<div class="empty">
+      <div class="skeleton" style="width:42px;height:42px;border-radius:50%"></div>
+      <div>正在与全库指纹比对…</div></div>`;
+    try {
+      const r = await api('/api/similar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rel, threshold }),
+        timeoutMs: 180000
+      });
+      similarState.target = r.target;
+      similarState.rows = [...(r.exact || []), ...(r.similar || [])];
+      similarState.cropThreshold = r.cropThreshold;
+      renderSimilarPanel();
+    } catch (e) {
+      $('similarMeta').textContent = '';
+      $('similarBody').innerHTML = `<div class="empty">查找失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  async function openSimilarPanel(rel, opts = {}) {
+    if (!rel) return toast('请先选择图片', 'warn');
+    const defaultThreshold = Number(state.cfg && state.cfg.dedup && state.cfg.dedup.hammingThreshold) || 5;
+    similarState = { rel, threshold: defaultThreshold, target: null, rows: [], cropThreshold: 5 };
+    // 从灯箱打开时盖在灯箱之上（灯箱 z-index 较高）
+    $('similarPanel').style.zIndex = opts.fromLightbox ? '135' : '';
+    openModal('similarPanel');
+    await loadSimilar();
+  }
+
+  if ($('lbFindSimilar')) {
+    $('lbFindSimilar').addEventListener('click', () => {
+      const rel = state.lb.list[state.lb.pos];
+      if (rel) openSimilarPanel(rel, { fromLightbox: true });
+    });
+  }
+  window.addEventListener('lti:find-similar', (e) => {
+    const rel = e.detail && e.detail.rel;
+    if (rel) openSimilarPanel(rel);
+  });
+  if ($('btnSimilarCopy')) {
+    $('btnSimilarCopy').addEventListener('click', async () => {
+      const rels = similarState.rows.map((r) => r.rel);
+      if (!rels.length) return;
+      try {
+        const { text } = await api('/api/links/export', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: rels, linkType: state.linkType, format: 'txt' })
+        });
+        await copyText(text);
+        toast(`已复制 ${rels.length} 条结果链接`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  }
+
+  /* ================================================================
+   * 新增功能三：图片原位替换（保持链接不变，旧图可回滚）
+   * ================================================================ */
+  let replaceState = { rel: '', fromLightbox: false, busy: false, history: [] };
+
+  /** 渲染替换面板中的当前图片信息 */
+  function renderReplaceCurrent() {
+    const rel = replaceState.rel;
+    const row = state.libAll.find((r) => r.rel === rel) || { rel, name: rel.split('/').pop() };
+    const v = row.mtime ? `&v=${Math.round(row.mtime)}` : '';
+    $('replaceCurrent').innerHTML = `
+      <img class="replace-thumb" src="/api/thumb?p=${encodeURIComponent(rel)}&w=360${v}" alt="${escapeHtml(row.name || rel)}" />
+      <div class="replace-info">
+        <div class="replace-name">${escapeHtml(rel)}</div>
+        <div class="muted">${row.w && row.h ? `${row.w}×${row.h} · ` : ''}${row.size ? fmtSize(row.size) : ''}${row.format ? ` · ${escapeHtml(String(row.format).toUpperCase())}` : ''}</div>
+        <div class="muted">替换后路径、编号、链接完全不变；外站如启用了 CDN 缓存，需等待缓存刷新。</div>
+      </div>`;
+  }
+
+  /** 渲染替换历史列表（含回滚按钮） */
+  function renderReplaceHistory() {
+    const box = $('replaceHistory');
+    const items = replaceState.history || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="muted">这张图还没有替换记录。替换后旧版本会保存在这里，可随时回滚。</div>';
+      return;
+    }
+    box.innerHTML = items.map((it) => {
+      const dims = it.oldW && it.oldH && it.newW && it.newH
+        ? `${it.oldW}×${it.oldH} → ${it.newW}×${it.newH}` : '';
+      const label = it.action === 'rollback' ? '回滚' : '替换';
+      return `<div class="replace-hist-row">
+        <div class="replace-hist-main">
+          <div><b>${label}</b> · ${escapeHtml(fmtTime(it.at))}${it.restoredFrom ? ' · 由回滚产生' : ''}</div>
+          <div class="muted">${escapeHtml(fmtSize(it.oldSize))} → ${escapeHtml(fmtSize(it.newSize))}${dims ? ` · ${escapeHtml(dims)}` : ''}</div>
+        </div>
+        <button class="btn small ghost" type="button" data-replace-rollback="${escapeHtml(it.id)}">回滚到此版本</button>
+      </div>`;
+    }).join('');
+  }
+
+  async function loadReplaceHistory() {
+    const box = $('replaceHistory');
+    box.innerHTML = '<div class="muted">读取历史…</div>';
+    try {
+      const r = await api('/api/replace/history?rel=' + encodeURIComponent(replaceState.rel));
+      replaceState.history = r.items || [];
+      renderReplaceHistory();
+    } catch (e) {
+      box.innerHTML = `<div class="muted">读取失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  /** 替换 / 回滚成功后同步灯箱与图库缓存中的行信息（mtime 决定缩略图缓存键） */
+  function syncAfterImageChange() {
+    const map = state.lb && state.lb.rows;
+    if (map) {
+      for (const key of [...map.keys()]) {
+        const fresh = state.libAll.find((r) => r.rel === key);
+        if (fresh) map.set(key, { ...map.get(key), ...fresh });
+      }
+    }
+    if (!$('lightbox').hidden) renderLightbox();
+  }
+
+  async function openReplacePanel(rel, opts = {}) {
+    if (!rel) return toast('请先选择图片', 'warn');
+    replaceState = { rel, fromLightbox: !!opts.fromLightbox, busy: false, history: [] };
+    $('replaceMeta').textContent = rel.split('/').pop();
+    $('replaceFile').value = '';
+    $('replaceMsg').hidden = true;
+    $('replaceMsg').className = 'form-msg';
+    $('replaceMsg').textContent = '';
+    $('replaceHint').textContent = '';
+    $('btnReplaceConfirm').disabled = true;
+    $('btnReplaceConfirm').textContent = '开始替换';
+    renderReplaceCurrent();
+    $('replacePanel').style.zIndex = opts.fromLightbox ? '135' : '';
+    openModal('replacePanel');
+    await loadReplaceHistory();
+  }
+
+  if ($('replaceFile')) {
+    $('replaceFile').addEventListener('change', () => {
+      const file = $('replaceFile').files && $('replaceFile').files[0];
+      $('btnReplaceConfirm').disabled = !file || replaceState.busy;
+      $('replaceHint').textContent = file ? `已选择：${file.name}（${fmtSize(file.size)}）` : '';
+    });
+  }
+
+  if ($('btnReplaceConfirm')) {
+    $('btnReplaceConfirm').addEventListener('click', async () => {
+      const file = $('replaceFile').files && $('replaceFile').files[0];
+      if (!file) return;
+      const rel = replaceState.rel;
+      const ok = await confirmDialog({
+        title: '替换图片',
+        message: `用「${file.name}」替换 ${rel}？`,
+        detail: '路径、编号与已发出的链接保持不变；旧图会备份到替换历史，可随时回滚。',
+        okText: '开始替换', danger: false
+      });
+      if (!ok) return;
+      replaceState.busy = true;
+      const btn = $('btnReplaceConfirm');
+      btn.disabled = true;
+      btn.textContent = '替换中…';
+      $('replaceMsg').hidden = true;
+      try {
+        // FormData 交给浏览器自动设置 multipart 边界，不手动指定 Content-Type
+        const fd = new FormData();
+        fd.append('rel', rel);
+        fd.append('file', file);
+        const r = await api('/api/replace', { method: 'POST', body: fd, timeoutMs: 180000 });
+        toast(`已替换：${r.name}（${fmtSize(r.oldSize)} → ${fmtSize(r.newSize)}）${r.notice ? ' · ' + r.notice : ''}`, 'ok');
+        $('replaceFile').value = '';
+        $('replaceHint').textContent = '';
+        await refreshLibrary();
+        refreshGitStatus();
+        syncAfterImageChange();
+        if ($('replacePanel') && !$('replacePanel').hidden) {
+          renderReplaceCurrent();
+          await loadReplaceHistory();
+        }
+      } catch (e) {
+        $('replaceMsg').hidden = false;
+        $('replaceMsg').className = 'form-msg err';
+        $('replaceMsg').textContent = `替换失败：${e.message}`;
+        toast(`替换失败：${e.message}`, 'err');
+      } finally {
+        replaceState.busy = false;
+        btn.textContent = '开始替换';
+        const hasFile = $('replaceFile').files && $('replaceFile').files[0];
+        btn.disabled = !hasFile;
+      }
+    });
+  }
+
+  if ($('replaceHistory')) {
+    $('replaceHistory').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-replace-rollback]');
+      if (!btn) return;
+      const id = btn.dataset.replaceRollback;
+      const ok = await confirmDialog({
+        title: '回滚替换',
+        message: '把这张图回滚到该历史版本？',
+        detail: '当前图片会存入替换历史（之后仍可再切回来），路径与链接保持不变。',
+        okText: '回滚', danger: false
+      });
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        const r = await api('/api/replace/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rel: replaceState.rel, id }),
+          timeoutMs: 180000
+        });
+        toast(`已回滚：${r.name}（${fmtSize(r.oldSize)} → ${fmtSize(r.newSize)}）`, 'ok');
+        await refreshLibrary();
+        refreshGitStatus();
+        syncAfterImageChange();
+        renderReplaceCurrent();
+        await loadReplaceHistory();
+      } catch (err) {
+        toast(`回滚失败：${err.message}`, 'err');
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($('lbReplace')) {
+    $('lbReplace').addEventListener('click', () => {
+      const rel = state.lb.list[state.lb.pos];
+      if (rel) openReplacePanel(rel, { fromLightbox: true });
+    });
+  }
+  window.addEventListener('lti:replace-image', (e) => {
+    const rel = e.detail && e.detail.rel;
+    if (rel) openReplacePanel(rel);
+  });
+  setModalGuard('replacePanel',
+    () => replaceState.busy,
+    '图片正在替换，关闭面板会丢失进度。',
+    '替换请求可能仍在后台执行；建议等待完成。');
+
+  /* ================================================================
+   * 新增功能四：搜索历史与语法提示
+   * ----------------------------------------------------------------
+   * 搜索语法解析在 app.js 的 rowMatchesFilters（多条件 AND、引号、- 排除）；
+   * 这里负责：最近搜索持久化到 localStorage、聚焦搜索框展示历史与语法速查、
+   * 点击历史快速应用（同时写入 URL，刷新后可恢复）。
+   * ================================================================ */
+  const SEARCH_HISTORY_KEY = 'lti.searchHistory';
+  const SEARCH_HISTORY_MAX = 12;
+
+  function loadSearchHistory() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY) || '[]');
+      return Array.isArray(arr)
+        ? arr.filter((x) => typeof x === 'string' && x.trim()).slice(0, SEARCH_HISTORY_MAX)
+        : [];
+    } catch (e) { return []; }
+  }
+
+  function saveSearchHistory(list) {
+    try {
+      localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify((list || []).slice(0, SEARCH_HISTORY_MAX)));
+    } catch (e) { /* localStorage 不可用时仅失去历史记录，不影响搜索 */ }
+  }
+
+  function rememberSearch(keyword) {
+    const kw = String(keyword || '').trim().slice(0, 200);
+    if (!kw) return;
+    const list = loadSearchHistory().filter((x) => x !== kw);
+    list.unshift(kw);
+    saveSearchHistory(list);
+    const box = $('searchHistory');
+    if (box && !box.hidden) renderSearchHistory(true);
+  }
+
+  /** 应用一段搜索词（统计面板点击、历史点击共用）：同步输入框、过滤、URL 与历史 */
+  function applySearchKeyword(keyword, opts = {}) {
+    const kw = String(keyword || '').trim().slice(0, 200);
+    state.keyword = kw;
+    if ($('searchBox')) $('searchBox').value = kw;
+    applyFilters();
+    window.scrollTo(0, 0);
+    if (opts.remember !== false) rememberSearch(kw);
+  }
+
+  /** 渲染搜索框下拉：最近搜索（按当前输入过滤）+ 语法速查 */
+  function renderSearchHistory(show) {
+    const box = $('searchHistory');
+    const input = $('searchBox');
+    if (!box || !input) return;
+    if (!show) { box.hidden = true; return; }
+    const history = loadSearchHistory();
+    const current = input.value.trim();
+    const q = current.toLowerCase();
+    const filtered = history.filter((kw) => kw !== current && (!q || kw.toLowerCase().includes(q)));
+
+    const histHtml = filtered.length
+      ? `<div class="search-hist-head"><span>最近搜索</span>
+          <button class="search-hist-clear" type="button" data-search-clear>清空历史</button></div>
+        <div class="search-hist-list">${filtered.slice(0, 8).map((kw) =>
+          `<button class="search-hist-item" type="button" data-search-kw="${escapeHtml(kw)}" title="${escapeHtml(kw)}">${escapeHtml(kw)}</button>`).join('')}</div>`
+      : '';
+    const syntaxHtml = `<div class="search-syntax">
+      <div class="search-syntax-title">搜索语法（多个条件用空格分隔，同时满足；条件前加 - 表示排除）</div>
+      <div class="search-syntax-grid">
+        <code>tag:标签</code><code>author:作者</code><code>platform:平台</code><code>source:域名/来源</code>
+        <code>dir:目录前缀</code><code>title:标题</code><code>size:&gt;5mb</code><code>w:&gt;=1920</code>
+        <code>h:&gt;=1080</code><code>fmt:png</code><code>is:untagged</code><code>is:no-author</code>
+        <code>-tag:排除词</code><code>"带空格 关键词"</code>
+      </div>
+    </div>`;
+    box.innerHTML = histHtml + syntaxHtml;
+    box.hidden = false;
+  }
+
+  const searchBoxEl = $('searchBox');
+  const searchHistoryEl = $('searchHistory');
+  if (searchBoxEl && searchHistoryEl) {
+    // mousedown 阻止默认：点在历史项上不让输入框失焦，避免下拉先被 blur 隐藏导致点不到
+    searchHistoryEl.addEventListener('mousedown', (e) => e.preventDefault());
+    searchHistoryEl.addEventListener('click', (e) => {
+      const kwBtn = e.target.closest('[data-search-kw]');
+      if (kwBtn) {
+        applySearchKeyword(kwBtn.dataset.searchKw, { remember: true });
+        renderSearchHistory(false);
+        return;
+      }
+      if (e.target.closest('[data-search-clear]')) {
+        saveSearchHistory([]);
+        renderSearchHistory(true);
+      }
+    });
+    searchBoxEl.addEventListener('focus', () => renderSearchHistory(true));
+    searchBoxEl.addEventListener('input', () => {
+      if (document.activeElement === searchBoxEl) renderSearchHistory(true);
+    });
+    searchBoxEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        rememberSearch(searchBoxEl.value.trim());
+        renderSearchHistory(false);
+      } else if (e.key === 'Escape') {
+        // 仅收起下拉并退出输入框，阻止冒泡以免触发全局 Esc（关灯箱/清选区等）
+        e.stopPropagation();
+        renderSearchHistory(false);
+        searchBoxEl.blur();
+      }
+    });
+    searchBoxEl.addEventListener('change', () => {
+      const v = searchBoxEl.value.trim();
+      if (v) rememberSearch(v);
+    });
+    document.addEventListener('mousedown', (e) => {
+      if (!e.target.closest('.toolbar-search')) renderSearchHistory(false);
+    });
+  }
+
+  /* ================================================================
+   * 新增功能五：作者 / 平台 / 来源统计与筛选
+   * ----------------------------------------------------------------
+   * 直接基于已加载的 state.libAll（含每张图的作者/平台/来源/标签/状态）在本地统计，
+   * 不新增后端接口；点击任意条目会把对应条件写入搜索框（author:"…" 等），
+   * 由搜索语法统一完成筛选，用户还能在搜索框里继续叠加其他条件。
+   * ================================================================ */
+  let metaStatsFilter = '';
+
+  /** 来源分组：优先提取域名（复用 app.js 的 sourceHostOf），识别不了就用来源原文 */
+  function metaSourceGroupOf(row) {
+    const host = sourceHostOf(row);
+    if (host) return host;
+    return String(row.source || row.sourceUrl || '').trim();
+  }
+
+  /** 汇总统计：总览 + 作者/平台/来源分组（均按数量降序） */
+  function computeMetaStats(rows) {
+    const authors = new Map();
+    const platforms = new Map();
+    const sources = new Map();
+    let tagged = 0, partial = 0, untagged = 0;
+    let noAuthor = 0, noPlatform = 0, noSource = 0, noTags = 0;
+
+    for (const r of rows) {
+      const author = String(r.author || '').trim();
+      const platform = String(r.platform || '').trim();
+      const source = metaSourceGroupOf(r);
+      if (author) authors.set(author, (authors.get(author) || 0) + 1); else noAuthor += 1;
+      if (platform) platforms.set(platform, (platforms.get(platform) || 0) + 1); else noPlatform += 1;
+      if (source) sources.set(source, (sources.get(source) || 0) + 1); else noSource += 1;
+      const tags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : (Array.isArray(r.tags) ? r.tags : []);
+      if (!tags.length) noTags += 1;
+      const st = r.status || 'empty';
+      if (st === 'tagged') tagged += 1;
+      else if (st === 'partial') partial += 1;
+      else untagged += 1;
+    }
+    const sortMap = (map) => [...map.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    return {
+      total: rows.length,
+      tagged, partial, untagged,
+      noAuthor, noPlatform, noSource, noTags,
+      authors: sortMap(authors),
+      platforms: sortMap(platforms),
+      sources: sortMap(sources)
+    };
+  }
+
+  function renderMetaStats() {
+    const rows = state.libAll || [];
+    const st = computeMetaStats(rows);
+    $('metaStatsMeta').textContent =
+      `${st.total} 张 · ${st.authors.length} 位作者 · ${st.platforms.length} 个平台 · ${st.sources.length} 个来源`;
+    $('metaStatsCards').innerHTML = [
+      { k: '图片总数', v: `${st.total} 张`, s: `已标注 ${st.tagged} · 部分 ${st.partial} · 未标注 ${st.untagged}` },
+      { k: '作者', v: `${st.authors.length} 位`, s: `缺作者 ${st.noAuthor} 张` },
+      { k: '平台', v: `${st.platforms.length} 个`, s: `缺平台 ${st.noPlatform} 张` },
+      { k: '来源', v: `${st.sources.length} 个`, s: `缺来源 ${st.noSource} 张 · 缺标签 ${st.noTags} 张` }
+    ].map((c) => `<div class="maint-card">
+      <div class="k">${escapeHtml(c.k)}</div>
+      <div class="v">${escapeHtml(c.v)}</div>
+      <div class="s">${escapeHtml(c.s)}</div>
+    </div>`).join('');
+
+    const kw = metaStatsFilter.trim().toLowerCase();
+    const section = (title, list, kind) => {
+      const filtered = kw ? list.filter((x) => x.name.toLowerCase().includes(kw)) : list;
+      const max = Math.max(1, ...list.map((x) => x.count));
+      return `<div class="meta-stat-section">
+        <div class="meta-stat-title"><b>${escapeHtml(title)}</b>
+          <span class="muted">${filtered.length}/${list.length}</span></div>
+        <div class="meta-stat-list">${filtered.length
+          ? filtered.slice(0, 300).map((x) => `
+            <button class="meta-stat-row" type="button" data-stat-kind="${kind}"
+              data-stat-name="${escapeHtml(x.name)}" title="按「${escapeHtml(x.name)}」筛选图片">
+              <span class="meta-stat-name">${escapeHtml(x.name)}</span>
+              <span class="meta-stat-bar"><i style="width:${Math.max(4, Math.round(x.count / max * 100))}%"></i></span>
+              <span class="meta-stat-count">${x.count}</span>
+            </button>`).join('')
+          : '<div class="meta-stat-empty">没有匹配的条目</div>'}</div>
+      </div>`;
+    };
+    $('metaStatsGrid').innerHTML =
+      section('作者', st.authors, 'author') +
+      section('平台', st.platforms, 'platform') +
+      section('来源（域名 / 说明）', st.sources, 'source');
+  }
+
+  async function openMetaStatsPanel() {
+    if (!state.libAll.length) {
+      try { await refreshLibrary(); } catch (e) { return toast(`读取图片列表失败：${e.message}`, 'err'); }
+    }
+    metaStatsFilter = '';
+    if ($('metaStatsSearch')) $('metaStatsSearch').value = '';
+    renderMetaStats();
+    openModal('metaStatsPanel');
+  }
+
+  if ($('btnMetaStats')) $('btnMetaStats').addEventListener('click', () => openMetaStatsPanel());
+  if ($('metaStatsSearch')) {
+    $('metaStatsSearch').addEventListener('input', () => {
+      metaStatsFilter = $('metaStatsSearch').value || '';
+      renderMetaStats();
+    });
+  }
+  if ($('metaStatsGrid')) {
+    $('metaStatsGrid').addEventListener('click', (e) => {
+      const row = e.target.closest('.meta-stat-row');
+      if (!row) return;
+      const kind = row.dataset.statKind;
+      const name = row.dataset.statName || '';
+      if (!name) return;
+      // 转义引号后写入搜索语法：author:"名字" / platform:"平台" / source:"域名或来源"
+      const safe = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      closeModal('metaStatsPanel', true);
+      switchView('library');
+      applySearchKeyword(`${kind}:"${safe}"`);
+    });
+  }
 
 })();

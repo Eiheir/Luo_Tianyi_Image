@@ -12,14 +12,18 @@
  * 不使用数据描述符——Windows 资源管理器/macOS 归档工具对描述符的 stored
  * 条目兼容性参差不齐，两遍读换来的是最广泛的解压兼容性（磁盘缓存使第二遍几乎免费）。
  *
- * 限制（32 位 ZIP 格式本身）：条目数 < 65535、单文件 < 4GB、包体 < ~3.5GB；
- * 超出由调用方在创建任务前拒绝（见 server.js /api/download/zip）。
+ * 限制：单个条目仍受 ZIP32 4GB 限制（实际图片不会达到）；当中央目录偏移超过
+ * 4GB 或条目数达到 65535 时，自动写出 ZIP64 extra / ZIP64 EOCD + 定位器，
+ * 因此整包可超过 4GB（“导出完整备份”依赖该能力）。
  */
 
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { once } = require('events');
+
+const U32_MAX = 0xFFFFFFFF;
+const U16_MAX = 0xFFFF;
 
 /* ---------- CRC32（ISO 3309，多项式 0xEDB88320） ---------- */
 const CRC_TABLE = (() => {
@@ -47,9 +51,79 @@ function dosDateTime(d) {
 }
 
 /**
+ * 构造一条中央目录记录（46B 固定头 + 文件名 + 可选 ZIP64 extra）。
+ * 仅在本地偏移超过 4GB 时写 ZIP64 extra（尺寸与条目大小本身均 <4GB）。
+ */
+function centralRecord({ nameBuf, time, date, crc, size, localOffset }) {
+  const zip64Offset = localOffset >= U32_MAX;
+  let extra = null;
+  let version = 20;
+  if (zip64Offset) {
+    extra = Buffer.alloc(4 + 8);
+    extra.writeUInt16LE(0x0001, 0); // ZIP64 extended information extra field
+    extra.writeUInt16LE(8, 2);
+    extra.writeBigUInt64LE(BigInt(localOffset), 4);
+    version = 45;
+  }
+  const ch = Buffer.alloc(46);
+  ch.writeUInt32LE(0x02014b50, 0);  // 中央目录签名
+  ch.writeUInt16LE(version, 4);     // 创建版本
+  ch.writeUInt16LE(version, 6);     // 解压所需版本
+  ch.writeUInt16LE(0x0800, 8);      // 同样的 UTF-8 标志
+  ch.writeUInt16LE(0, 10);          // 压缩方式 stored
+  ch.writeUInt16LE(time, 12); ch.writeUInt16LE(date, 14);
+  ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(size, 20); ch.writeUInt32LE(size, 24);
+  ch.writeUInt16LE(nameBuf.length, 28); // 文件名长度
+  ch.writeUInt16LE(extra ? extra.length : 0, 30); // extra 长度
+  // comment 长度 / 磁盘号 / 内部属性 / 外部属性均为 0
+  ch.writeUInt32LE(zip64Offset ? U32_MAX : localOffset, 42);
+  return Buffer.concat(extra ? [ch, nameBuf, extra] : [ch, nameBuf]);
+}
+
+/**
+ * 构造 ZIP 收尾记录：中央目录偏移/大小超 4GB 或条目数达到 65535 时自动写 ZIP64 EOCD。
+ * @param {{count:number, cdSize:number, cdStart:number, zip64Offset:number}} p
+ *   zip64Offset 为 ZIP64 EOCD 记录（紧随中央目录之后）在包内的起始偏移
+ */
+function buildEndRecords({ count, cdSize, cdStart, zip64Offset }) {
+  const needZip64 = count >= U16_MAX || cdSize >= U32_MAX || cdStart >= U32_MAX;
+  const parts = [];
+  if (needZip64) {
+    const z = Buffer.alloc(56);
+    z.writeUInt32LE(0x06064b50, 0);   // ZIP64 end of central directory record
+    z.writeBigUInt64LE(44n, 4);       // 本记录剩余长度
+    z.writeUInt16LE(45, 12);          // 创建版本
+    z.writeUInt16LE(45, 14);          // 解压所需版本
+    z.writeUInt32LE(0, 16);           // 本磁盘号
+    z.writeUInt32LE(0, 20);           // 中央目录起始磁盘号
+    z.writeBigUInt64LE(BigInt(count), 24); // 本磁盘条目数
+    z.writeBigUInt64LE(BigInt(count), 32); // 总条目数
+    z.writeBigUInt64LE(BigInt(cdSize), 40);
+    z.writeBigUInt64LE(BigInt(cdStart), 48);
+    parts.push(z);
+    const loc = Buffer.alloc(20);
+    loc.writeUInt32LE(0x07064b50, 0); // ZIP64 end of central directory locator
+    loc.writeUInt32LE(0, 4);          // ZIP64 EOCD 所在磁盘
+    loc.writeBigUInt64LE(BigInt(zip64Offset), 8);
+    loc.writeUInt32LE(1, 16);         // 总磁盘数
+    parts.push(loc);
+  }
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  const count16 = count >= U16_MAX ? U16_MAX : count;
+  eocd.writeUInt16LE(count16, 8);
+  eocd.writeUInt16LE(count16, 10);
+  eocd.writeUInt32LE(cdSize >= U32_MAX ? U32_MAX : cdSize, 12);
+  eocd.writeUInt32LE(cdStart >= U32_MAX ? U32_MAX : cdStart, 16);
+  parts.push(eocd);
+  return Buffer.concat(parts);
+}
+
+/**
  * 把若干文件打包成 ZIP 流式写入 HTTP 响应。
  * @param {import('http').ServerResponse} res
- * @param {Array<{abs:string, name:string}>} entries name 为包内文件名（不含目录分隔符）
+ * @param {Array<{abs?:string, data?:Buffer|string, name:string, mtime?:Date}>} entries
+ *   name 为包内路径（用 / 分隔目录，不允许 ..）；提供 abs 时流式读盘，提供 data 时写入内存内容
  * @param {string} zipName 下载文件名（Content-Disposition 使用）
  */
 async function streamZip(res, entries, zipName) {
@@ -69,16 +143,27 @@ async function streamZip(res, entries, zipName) {
 
   const centrals = [];
   for (const e of entries) {
-    const nameBuf = Buffer.from(e.name, 'utf8');
-    const st = await fsp.stat(e.abs);
-    const { time, date } = dosDateTime(new Date(st.mtimeMs));
+    const name = String(e.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!name || name.split('/').includes('..')) throw new Error('非法 ZIP 条目名');
+    const nameBuf = Buffer.from(name, 'utf8');
+    const inline = e.data !== undefined && e.data !== null;
+    const dataBuf = inline ? (Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data), 'utf8')) : null;
 
-    // 第一遍：流式累计 CRC32 与大小（不落内存）
-    let crc = 0, size = 0;
-    for await (const chunk of fs.createReadStream(e.abs)) {
-      if (aborted) return;
-      crc = crc32(chunk, crc); size += chunk.length;
+    let time, date, crc = 0, size = 0;
+    if (inline) {
+      crc = crc32(dataBuf);
+      size = dataBuf.length;
+      ({ time, date } = dosDateTime(e.mtime ? new Date(e.mtime) : new Date()));
+    } else {
+      const st = await fsp.stat(e.abs);
+      ({ time, date } = dosDateTime(new Date(st.mtimeMs)));
+      // 第一遍：流式累计 CRC32 与大小（不落内存）
+      for await (const chunk of fs.createReadStream(e.abs)) {
+        if (aborted) return;
+        crc = crc32(chunk, crc); size += chunk.length;
+      }
     }
+    if (size >= U32_MAX) throw new Error(`单个文件超过 4GB，暂不支持 ZIP 打包：${name}`);
 
     // 本地文件头（30B）+ 文件名 + 数据
     const lh = Buffer.alloc(30);
@@ -92,33 +177,33 @@ async function streamZip(res, entries, zipName) {
     const localOffset = offset;
     await writeBuf(lh);
     await writeBuf(nameBuf);
-    // 第二遍：流式写出数据
-    for await (const chunk of fs.createReadStream(e.abs)) await writeBuf(chunk);
+    if (inline) {
+      if (dataBuf.length) await writeBuf(dataBuf);
+    } else {
+      // 第二遍：流式写出数据
+      for await (const chunk of fs.createReadStream(e.abs)) await writeBuf(chunk);
+    }
 
-    // 中央目录记录（46B + 文件名），全部后置写入
-    const ch = Buffer.alloc(46);
-    ch.writeUInt32LE(0x02014b50, 0);  // 中央目录签名
-    ch.writeUInt16LE(20, 0);          // 创建版本
-    ch.writeUInt16LE(20, 2);          // 解压所需版本
-    ch.writeUInt16LE(0x0800, 4);      // 同样的 UTF-8 标志
-    ch.writeUInt16LE(0, 6);
-    ch.writeUInt16LE(time, 8); ch.writeUInt16LE(date, 10);
-    ch.writeUInt32LE(crc, 12); ch.writeUInt32LE(size, 16); ch.writeUInt32LE(size, 20);
-    ch.writeUInt16LE(nameBuf.length, 28); // extra/comment/磁盘号/内外属性均 0
-    ch.writeUInt32LE(0, 38);          // 外部文件属性
-    ch.writeUInt32LE(localOffset, 42);
-    centrals.push(Buffer.concat([ch, nameBuf]));
+    // 中央目录记录（46B + 文件名 [+ ZIP64 extra]），全部后置写入
+    centrals.push(centralRecord({ nameBuf, time, date, crc, size, localOffset }));
   }
 
-  // 中央目录 + EOCD 收尾
+  // 中央目录 + EOCD 收尾（必要时 ZIP64）
   const cdStart = offset;
   for (const c of centrals) await writeBuf(c);
   const cdSize = offset - cdStart;
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdSize, 12); eocd.writeUInt32LE(cdStart, 16);
-  res.end(eocd);
+  res.end(buildEndRecords({
+    count: entries.length,
+    cdSize,
+    cdStart,
+    zip64Offset: offset
+  }));
 }
 
-module.exports = { streamZip, crc32 };
+module.exports = {
+  streamZip,
+  crc32,
+  // 导出纯函数便于单测 ZIP64 记录
+  _centralRecord: centralRecord,
+  _buildEndRecords: buildEndRecords
+};

@@ -2026,7 +2026,12 @@ function compareAgainstLibrary(index, md5, dhash, threshold, opts = {}) {
     if (via) similar.push({ rel, distance, via, ...(via === 'ncc' || via === 'text' ? { score } : {}) });
   }
   similar.sort((a, b) => a.distance - b.distance);
-  return { exact, similar: similar.slice(0, 8) }; // 相似列表最多提示 8 条，避免刷屏
+  // 默认最多返回 8 条（上传前查重提示，避免刷屏）；「库内找相似」可通过 opts.limit 放宽数量
+  const rawLimit = Number(opts.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(200, Math.floor(rawLimit))
+    : 8;
+  return { exact, similar: similar.slice(0, limit) };
 }
 
 /* ---------------------------------------------------------------
