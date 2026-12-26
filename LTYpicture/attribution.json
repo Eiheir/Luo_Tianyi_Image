@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-17T11:52:01.843Z",
+  "updatedAt": "2026-12-26T13:00:25.847Z",
   "fields": [
     "author",
     "authorUrl",
@@ -8,7 +8,7 @@
     "sourceUrl",
     "platform"
   ],
-  "count": 720,
+  "count": 722,
   "images": {
     "emoticon/Zi_Series/001.jpg": {
       "author": "Armillary_璇玑",
@@ -3102,6 +3102,14 @@
     },
     "wallpapers&illustration/heng/0694.jpg": {
       "sourceUrl": "https://i0.hdslb.com/bfs/new_dyn/5f72a97c07e09f66eefa61a5de45a5f436081646.jpg",
+      "platform": "i0.hdslb.com"
+    },
+    "wallpapers&illustration/heng/0695.png": {
+      "sourceUrl": "https://i0.hdslb.com/bfs/new_dyn/1ea28bc3c075066c37b81b7cc26d971b36081646.png",
+      "platform": "i0.hdslb.com"
+    },
+    "wallpapers&illustration/heng/0697.jpg": {
+      "sourceUrl": "https://i0.hdslb.com/bfs/new_dyn/7004a394faf3dfc0c4c9c5dd3a6f998436081646.jpg",
       "platform": "i0.hdslb.com"
     },
     "wallpapers&illustration/shu/0008.png": {
