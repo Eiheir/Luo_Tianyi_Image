@@ -1980,8 +1980,10 @@ function compareAgainstLibrary(index, md5, dhash, threshold, opts = {}) {
   const nccCache = new Map();
 
   for (const [rel, item] of Object.entries(index.items)) {
-    // 表情包只与本主题目录内的文件比对；壁纸/临时目录不受影响
-    if (incomingRel && !emoticonPairAllowed(incomingRel, rel, cfg)) continue;
+    // 表情包只与本主题目录内的文件比对；壁纸/临时目录不受影响。
+    // ignoreScope=true 供"任意图片反查库内"使用：外部查询图没有目录归属，
+    // 允许跨全部主题/分类比对，结果仍通过备注展示目标所属目录。
+    if (!opts.ignoreScope && incomingRel && !emoticonPairAllowed(incomingRel, rel, cfg)) continue;
     if (md5 && item.md5 === md5) { exact.push(rel); continue; }
 
     let distance = 64;

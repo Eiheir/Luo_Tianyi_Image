@@ -135,6 +135,13 @@ async function rotateImages(cfg, index, rels, opts = {}) {
         targetRel = `${dirRel}/${path.basename(targetAbs)}`;
       }
 
+      // 覆盖/删除原文件之前先让调用方备份原始字节（失败则不执行旋转，保证仍可撤销）
+      if (typeof opts.backupOriginal === 'function') {
+        await opts.backupOriginal({
+          rel, buffer: input, newRel: targetRel, moved: targetRel !== rel
+        });
+      }
+
       // 原子写：先写 .rotate.tmp，再 rename 到目标路径
       const tmp = targetAbs + '.rotate.tmp';
       await fsp.writeFile(tmp, rotated.buffer);

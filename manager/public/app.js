@@ -2969,11 +2969,11 @@ function colorBucketsOfRow(row) {
   return hex ? [state.colorBuckets.get(key) || colorBucketOf(hex)] : [];
 }
 
-/** 单主色 / 多色组合的统一匹配；表情包不参与颜色分类 */
-function rowMatchesColor(row) {
+/** 单主色 / 多色组合的统一匹配；表情包不参与颜色分类。f 可传入筛选方案对象 */
+function rowMatchesColor(row, f = state) {
   if (row.category === 'emoticon') return false;
   const buckets = colorBucketsOfRow(row);
-  const combo = state.colorCombo;
+  const combo = f.colorCombo || { include: [], exclude: [], mode: 'any' };
   if (combo.include.length || combo.exclude.length) {
     if (combo.exclude.some((c) => buckets.includes(c))) return false;
     if (!combo.include.length) return true;
@@ -2981,7 +2981,7 @@ function rowMatchesColor(row) {
       ? combo.include.every((c) => buckets.includes(c))
       : combo.include.some((c) => buckets.includes(c));
   }
-  return state.colorFilter ? buckets.includes(state.colorFilter) : true;
+  return f.colorFilter ? buckets.includes(f.colorFilter) : true;
 }
 
 /* ---------------- 多色组合面板 ---------------- */
@@ -3124,9 +3124,13 @@ async function ensureColors(rows) {
 /* ---------------- 搜索语法（支持多条件 AND、引号与排除） ----------------
  * 可用键：
  *   tag:标签  author:作者  platform:平台  source:来源/域名  dir:目录前缀  title:标题
+ *   name:文件名  theme:表情包主题
  *   size:>5mb  w:>=1920  h:>=1080（支持 > >= < <= = 与 b/kb/mb/gb 单位）
+ *   ratio:16:9|ratio:>1.5|ratio:<=1（宽/高，支持 a:b 与数值比较）
+ *   color:红色|blue|#66ccff（按主色/多色组合的颜色系匹配，首次会分析颜色）
  *   fmt:png（格式，jpeg 视作 jpg）  cat:heng|shu|avatar|emoticon|temporary
- *   is:tagged|partial|untagged|no-author|no-source|no-tags|no-alt|no-platform
+ *   month:2026-12|2026  year:2026（文件修改时间）
+ *   is:tagged|partial|untagged|no-author|no-source|no-tags|no-alt|no-platform|no-description
  * 多个条件以空格分隔（同时满足）；任意条件前加 - 表示排除；值可用双引号包裹（支持空格与冒号）；
  * 无法识别的 `键:值` 按普通关键词处理，避免误伤文件名里自带冒号的搜索。 */
 
@@ -3159,9 +3163,9 @@ function tokenizeSearch(input) {
 
 /** 语法键集合：只有这些前缀会被当成条件，其余冒号内容按普通关键词搜索 */
 const SEARCH_SYNTAX_KEYS = new Set([
-  'tag', 'author', 'platform', 'source', 'dir', 'title',
-  'size', 'w', 'width', 'h', 'height',
-  'fmt', 'format', 'cat', 'category', 'is'
+  'tag', 'author', 'platform', 'source', 'dir', 'title', 'name', 'theme',
+  'size', 'w', 'width', 'h', 'height', 'ratio', 'month', 'year',
+  'color', 'fmt', 'format', 'ext', 'cat', 'category', 'is'
 ]);
 
 /** 解析单个 token：{ negate, key, value }；命中语法键才有 key */
@@ -3201,6 +3205,54 @@ function compareNumericExpr(actual, expr) {
     default: return v >= n;
   }
 }
+
+/**
+ * 宽高比表达式比较：`16:9` / `16/9`（无运算符时容差 2%）、`>1.5`、`<=1`。
+ * 按 宽/高 计算，竖图比例小于 1（如 9:16 → 0.5625）。
+ */
+function compareRatioExpr(row, expr) {
+  const w = Number(row.w) || 0;
+  const h = Number(row.h) || 0;
+  if (!w || !h) return false;
+  const actual = w / h;
+  const s = String(expr || '').trim().toLowerCase();
+  const cmp = (v, target, op) => {
+    switch (op || '=') {
+      case '>': return v > target;
+      case '>=': return v >= target;
+      case '<': return v < target;
+      case '<=': return v <= target;
+      default: return Math.abs(v - target) <= target * 0.02;
+    }
+  };
+  let m = /^(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(?::|\/)\s*(\d+(?:\.\d+)?)$/.exec(s);
+  if (m) {
+    const a = parseFloat(m[2]);
+    const b = parseFloat(m[3]);
+    if (!a || !b) return false;
+    return cmp(actual, a / b, m[1] || '');
+  }
+  m = /^(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)$/.exec(s);
+  if (!m) return false;
+  const target = parseFloat(m[2]);
+  if (!Number.isFinite(target) || target <= 0) return false;
+  return cmp(actual, target, m[1] || '');
+}
+
+/** 关键词里是否包含 color: 条件（用于触发懒分析颜色） */
+function keywordColorTokens(keyword) {
+  if (!keyword) return [];
+  return tokenizeSearch(keyword)
+    .map(parseSearchToken)
+    .filter((t) => t.key === 'color' && t.value);
+}
+
+const COLOR_LABEL_TO_BUCKET = {
+  红色: 'red', 红: 'red', 橙色: 'orange', 橙: 'orange', 黄色: 'yellow', 黄: 'yellow',
+  绿色: 'green', 绿: 'green', 青色: 'cyan', 青: 'cyan', 蓝色: 'blue', 蓝: 'blue',
+  紫色: 'purple', 紫: 'purple', 粉色: 'pink', 粉: 'pink', 红色系: 'red',
+  黑白灰: 'mono', 灰色: 'mono', 黑白: 'mono', 灰度: 'mono'
+};
 
 /** 从来源链接/来源说明中提取来源域名（去掉 www.），无法识别时返回空串 */
 function sourceHostOf(row) {
@@ -3259,7 +3311,48 @@ function rowMatchesSearchToken(r, parsed) {
     hit = compareNumericExpr(r.w, value);
   } else if (key === 'h' || key === 'height') {
     hit = compareNumericExpr(r.h, value);
-  } else if (key === 'fmt' || key === 'format') {
+  } else if (key === 'name') {
+    hit = String(r.name || '').toLowerCase().includes(val);
+  } else if (key === 'theme') {
+    const em = (state.cfg && state.cfg.classify && state.cfg.classify.emoticonDir) || 'emoticon';
+    const rel = String(r.rel || '');
+    if (rel.startsWith(`${em}/`)) {
+      const rest = rel.slice(em.length + 1);
+      const slash = rest.indexOf('/');
+      const theme = slash >= 0 ? rest.slice(0, slash) : '';
+      hit = theme.toLowerCase().includes(val);
+    } else {
+      hit = false;
+    }
+  } else if (key === 'ratio') {
+    hit = compareRatioExpr(r, value);
+  } else if (key === 'month') {
+    const mk = monthKeyOf(r.mtime);
+    hit = mk === val || (/^\d{4}$/.test(val) && mk.startsWith(`${val}-`));
+  } else if (key === 'year') {
+    hit = monthKeyOf(r.mtime).slice(0, 4) === val;
+  } else if (key === 'color') {
+    if (r.category === 'emoticon') {
+      hit = false; // 表情包不参与颜色分类
+    } else {
+      const ckey = colorKeyOf(r);
+      const buckets = colorBucketsOfRow(r);
+      if (!buckets.length && !state.colorMap.has(ckey)) {
+        // 颜色尚未分析：先视为命中，applyFilters 会触发 ensureColors，完成后再收窄结果
+        hit = !state.colorTried.has(ckey);
+      } else {
+        const requested = COLOR_LABEL_TO_BUCKET[val] || (COLOR_LABELS[val] ? val : '');
+        if (requested) {
+          hit = buckets.includes(requested);
+        } else if (/^#?[0-9a-f]{6}$/i.test(val)) {
+          const hex = val.startsWith('#') ? val : `#${val}`;
+          hit = buckets.includes(colorBucketOf(hex));
+        } else {
+          hit = false;
+        }
+      }
+    }
+  } else if (key === 'fmt' || key === 'format' || key === 'ext') {
     const normalize = (x) => (String(x || '').toLowerCase() === 'jpeg' ? 'jpg' : String(x || '').toLowerCase());
     hit = normalize(val) === normalize(r.format);
   } else if (key === 'cat' || key === 'category') {
@@ -3274,6 +3367,7 @@ function rowMatchesSearchToken(r, parsed) {
     else if (val === 'no-tags') hit = !rowTags.length;
     else if (val === 'no-alt') hit = !(state.alts[r.rel] || r.alt);
     else if (val === 'no-platform') hit = !r.platform;
+    else if (val === 'no-description') hit = !r.description;
     else hit = false;
   }
   return negate ? !hit : hit;
@@ -3286,22 +3380,27 @@ function rowMatchesSearch(r, keyword) {
   return tokens.every((tok) => rowMatchesSearchToken(r, parseSearchToken(tok)));
 }
 
-/** 单张图是否命中当前筛选（ignoreMonth 供时间线统计各月数量时忽略月份条件） */
+/**
+ * 单张图是否命中筛选条件。
+ * opts.filter：使用给定筛选对象（如筛选方案/智能集合）代替当前 state，
+ * 供集合面板统计命中数量；opts.ignoreMonth 供时间线统计时忽略月份条件。
+ */
 function rowMatchesFilters(r, opts = {}) {
-  const d = state.dir;
+  const f = opts.filter || state;
+  const d = f.dir;
   if (d === '__other__') { if (r.category !== '其他') return false; }
   else if (d && !(r.rel === d || r.rel.startsWith(d + '/'))) return false;
-  if (state.format !== 'all' && r.format !== state.format) return false;
+  if (f.format && f.format !== 'all' && r.format !== f.format) return false;
   const rowTags = Array.isArray(state.tags[r.rel]) ? state.tags[r.rel] : [];
-  if (state.tagFilter && !rowTags.includes(state.tagFilter)) return false;
-  if (state.metaFilter === 'tagged' && r.status !== 'tagged') return false;
-  if (state.metaFilter === 'partial' && r.status !== 'partial') return false;
-  if (state.metaFilter === 'untagged' && r.status && r.status !== 'empty') return false;
-  // 搜索框支持多条件语法（tag:/author:/size:/is: 等），空搜索词视为全部命中
-  if (state.keyword && !rowMatchesSearch(r, state.keyword)) return false;
-  if (state.minSize && !(r.size >= state.minSize)) return false;
-  if (state.minWidth && !((r.w || 0) >= state.minWidth)) return false;
-  if (!opts.ignoreMonth && state.month && monthKeyOf(r.mtime) !== state.month) return false;
+  if (f.tagFilter && !rowTags.includes(f.tagFilter)) return false;
+  if (f.metaFilter === 'tagged' && r.status !== 'tagged') return false;
+  if (f.metaFilter === 'partial' && r.status !== 'partial') return false;
+  if (f.metaFilter === 'untagged' && r.status && r.status !== 'empty') return false;
+  // 搜索框支持多条件语法（tag:/author:/size:/ratio:/color:/is: 等），空搜索词视为全部命中
+  if (f.keyword && !rowMatchesSearch(r, f.keyword)) return false;
+  if (f.minSize && !(r.size >= f.minSize)) return false;
+  if (f.minWidth && !((r.w || 0) >= f.minWidth)) return false;
+  if (!opts.ignoreMonth && f.month && monthKeyOf(r.mtime) !== f.month) return false;
   return true;
 }
 
@@ -3320,6 +3419,17 @@ function applyFilters() {
     if (!state.colorAnalyzing) {
       rows = rows.filter((r) => rowMatchesColor(r));
     }
+  }
+
+  // 搜索语法里的 color: 条件：同样按需触发颜色分析，完成后再收窄结果
+  if (keywordColorTokens(state.keyword).length) {
+    const pending = rows.filter((r) => {
+      if (r.category === 'emoticon') return false;
+      const key = colorKeyOf(r);
+      return !state.colorMap.has(key) && !(state.colorSets.get(key) || []).length &&
+        !state.colorTried.has(key);
+    });
+    if (pending.length && !state.colorAnalyzing) ensureColors(pending);
   }
 
   const CAT_ORDER = { heng: 0, shu: 1, avatar: 2, emoticon: 3, temporary: 4, '其他': 5 };
@@ -7660,8 +7770,8 @@ let historyTotal = 0;
 
 /**
  * 判断一条历史记录能否撤销。
- * 只有服务端在记录时同时存下了回滚数据（pairs 或 batchId）且尚未被撤销过的记录，才返回撤销信息；
- * 老版本写入的历史记录没有这些字段，因此不会出现点了没反应的按钮。
+ * 只有服务端在记录时同时存下了回滚数据（pairs / batchId / undo）且尚未被撤销过的记录，
+ * 才返回撤销信息；老版本写入的历史记录没有这些字段，因此不会出现点了没反应的按钮。
  */
 function historyUndoOf(en) {
   if (!en || en.undone) return null;
@@ -7671,7 +7781,34 @@ function historyUndoOf(en) {
     return { kind: 'pairs', pairs: d.pairs, label };
   }
   if (en.type === 'trash' && d.batchId) return { kind: 'trash', batchId: d.batchId, label: '删除' };
+  if (d.undo && d.undo.kind === 'rotate') return { kind: 'op', op: 'rotate', label: '旋转' };
+  if (d.undo && d.undo.kind === 'convert' && Array.isArray(d.undo.items) && d.undo.items.length) {
+    return { kind: 'op', op: 'convert', label: '格式转换', replaceOriginal: !!d.undo.replaceOriginal };
+  }
+  if (d.undo && d.undo.kind === 'rename-theme') return { kind: 'op', op: 'rename-theme', label: '主题改名' };
   return null;
+}
+
+/** 撤销旋转 / 格式转换 / 主题改名：回滚数据由服务端按 undoOf 读取，这里只传记录时间戳 */
+async function undoBackedOperation(op, undoOf) {
+  const r = await api(`/api/undo/${op}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ undoOf }),
+    timeoutMs: 180000
+  });
+  if (op === 'rotate') {
+    toast(`已撤销旋转：恢复 ${r.restored || 0} 张原图`, 'ok');
+  } else if (op === 'convert') {
+    toast(`已撤销格式转换：恢复原图 ${r.restored || 0} 张，转换结果已移入回收站`, 'ok');
+  } else if (op === 'rename-theme') {
+    toast(`已撤销主题改名：${r.newRel || ''} → ${r.oldRel || ''}`, 'ok');
+  } else {
+    toast('已撤销', 'ok');
+  }
+  refreshLibrary();
+  refreshGitStatus();
+  if (!$('trashPanel').hidden) loadTrash();
 }
 
 function renderHistory() {
@@ -7732,12 +7869,22 @@ $('historyBody').addEventListener('click', async (e) => {
     const en = historyEntries.find((x) => Number(x.ts) === ts);
     const undo = historyUndoOf(en);
     if (!undo) return;
+    let detail = '会把图片改回这次操作之前的路径与编号；目标位置被占用时会整批拒绝。';
+    if (undo.kind === 'trash') {
+      detail = '会把这次移入回收站的图片整批恢复回原位置；编号被占用时会自动改号。';
+    } else if (undo.kind === 'op' && undo.op === 'rotate') {
+      detail = '会用操作前备份的原始字节恢复图片与原路径；被自动归类改到其他目录/编号的图片会移回原位。目标路径被占用时会拒绝。';
+    } else if (undo.kind === 'op' && undo.op === 'convert') {
+      detail = undo.replaceOriginal
+        ? '会恢复转换时移入回收站的原图，并把转换出的新文件移入回收站（可再恢复）。原图若已被清理则无法撤销。'
+        : '会把转换出的新文件移入回收站（可再恢复），原始图片保持不变。';
+    } else if (undo.kind === 'op' && undo.op === 'rename-theme') {
+      detail = '会把表情包主题目录名改回旧名；旧名目录已存在时会拒绝。';
+    }
     const go = await confirmDialog({
       title: '撤销这次操作',
       message: `撤销「${en.summary}」？`,
-      detail: undo.kind === 'trash'
-        ? '会把这次移入回收站的图片整批恢复回原位置；编号被占用时会自动改号。'
-        : '会把图片改回这次操作之前的路径与编号；目标位置被占用时会整批拒绝。',
+      detail,
       okText: '撤销',
       danger: true
     });
@@ -7745,6 +7892,7 @@ $('historyBody').addEventListener('click', async (e) => {
     undoBtn.disabled = true;
     try {
       if (undo.kind === 'trash') await undoTrashBatch(undo.batchId, ts);
+      else if (undo.kind === 'op') await undoBackedOperation(undo.op, ts);
       else await undoRenamePairs(undo.pairs, undo.label, ts);
       // 重新拉取历史：被撤销的那条会带上 undone 标记，按钮自动消失
       await loadHistory(true);

@@ -36,6 +36,8 @@ const zipstream = require('./core/zipstream');
 const replace = require('./core/replace');
 const health = require('./core/health');
 const backup = require('./core/backup');
+const reverseSearch = require('./core/reverseSearch');
+const undoBackup = require('./core/undoBackup');
 
 /* ---------------------------------------------------------------
  * 启动准备：配置、私有目录、索引
@@ -1328,6 +1330,274 @@ app.post('/api/provenance/iqdb', wrap(async (req, res) => {
   });
 }));
 
+/* ---------- 批量以图搜源（SauceNAO，串行限速 + 断点续跑） ---------- */
+
+const provenanceBatch = {
+  id: '', running: false, stopRequested: false, total: 0, done: 0,
+  matched: 0, noResult: 0, failed: 0, cached: 0,
+  startedAt: 0, finishedAt: 0, phase: '', current: '', error: '', items: []
+};
+
+/** 下发给前端的候选结果只保留必要字段，避免状态响应过大 */
+function trimSauceResult(r) {
+  return {
+    similarity: Number(r.similarity) || 0,
+    creator: r.creator || '',
+    title: r.title || '',
+    characters: r.characters || '',
+    sourceUrl: r.sourceUrl || '',
+    sourceLabel: r.sourceLabel || '',
+    platform: reverseSearch.platformOf(r.sourceUrl || ''),
+    pixivId: r.pixivId || '',
+    extUrls: (r.extUrls || []).slice(0, 3)
+  };
+}
+
+function provenanceBatchSnapshot() {
+  return {
+    id: provenanceBatch.id,
+    running: provenanceBatch.running,
+    stopRequested: provenanceBatch.stopRequested,
+    total: provenanceBatch.total,
+    done: provenanceBatch.done,
+    matched: provenanceBatch.matched,
+    noResult: provenanceBatch.noResult,
+    failed: provenanceBatch.failed,
+    cached: provenanceBatch.cached,
+    startedAt: provenanceBatch.startedAt,
+    finishedAt: provenanceBatch.finishedAt,
+    phase: provenanceBatch.phase,
+    current: provenanceBatch.current,
+    error: provenanceBatch.error,
+    items: provenanceBatch.items
+  };
+}
+
+/** 可被"停止"打断的等待（轮询 stopRequested，避免停止后还要干等 7.5s/90s） */
+async function provenanceSleep(ms) {
+  const end = Date.now() + Math.max(0, ms);
+  while (Date.now() < end) {
+    if (provenanceBatch.stopRequested) return false;
+    await new Promise((r) => setTimeout(r, Math.min(250, end - Date.now())));
+  }
+  return !provenanceBatch.stopRequested;
+}
+
+async function runProvenanceBatch(delay) {
+  const state = reverseSearch.loadState(cfg);
+  let searched = 0;
+  let consecutiveErrors = 0;
+  const pending = provenanceBatch.items.filter((it) => it.status === 'pending');
+  for (const item of pending) {
+    if (provenanceBatch.stopRequested) break;
+    item.status = 'running';
+    provenanceBatch.current = item.rel;
+    provenanceBatch.phase = `检索 ${provenanceBatch.done + 1}/${provenanceBatch.total}`;
+    const abs = path.join(cfg._paths.imageRoot, item.rel.replace(/\//g, path.sep));
+    try {
+      const results = await reverseSearch.searchSauceFile(abs);
+      const trimmed = results.slice(0, 3).map(trimSauceResult);
+      item.status = 'done';
+      item.results = trimmed;
+      item.best = trimmed[0] || null;
+      item.error = '';
+      state.items[item.md5] = {
+        rel: item.rel,
+        searchedAt: new Date().toISOString(),
+        results: results.slice(0, 5)
+      };
+      searched += 1;
+      if (trimmed.length) provenanceBatch.matched += 1;
+      else provenanceBatch.noResult += 1;
+      consecutiveErrors = 0;
+      if (searched % 5 === 0) await reverseSearch.saveState(cfg, state);
+    } catch (e) {
+      item.status = 'error';
+      item.error = e && e.message ? e.message : String(e);
+      item.results = [];
+      item.best = null;
+      provenanceBatch.failed += 1;
+      consecutiveErrors += 1;
+      state.items[item.md5] = {
+        rel: item.rel,
+        searchedAt: new Date().toISOString(),
+        error: item.error,
+        results: []
+      };
+      await reverseSearch.saveState(cfg, state).catch(() => {});
+      if ((e && e.status === 429) || consecutiveErrors >= 3) {
+        provenanceBatch.phase = '连续失败 / 限流，冷却 90 秒后继续…';
+        const keepGoing = await provenanceSleep(90000);
+        consecutiveErrors = 0;
+        if (!keepGoing) {
+          provenanceBatch.done += 1;
+          provenanceBatch.current = '';
+          break;
+        }
+      } else {
+        provenanceBatch.phase = '请求间隔等待（15 秒后继续）…';
+        const keepGoing = await provenanceSleep(15000);
+        if (!keepGoing) {
+          provenanceBatch.done += 1;
+          provenanceBatch.current = '';
+          break;
+        }
+      }
+    }
+    provenanceBatch.done += 1;
+    provenanceBatch.current = '';
+    // 单张间隔：匿名接口有频率限制，默认 7.5 秒，最低 2 秒（与 CLI 一致）
+    if (!await provenanceSleep(delay)) break;
+  }
+  await reverseSearch.saveState(cfg, state).catch(() => {});
+  provenanceBatch.current = '';
+  provenanceBatch.running = false;
+  provenanceBatch.finishedAt = Date.now();
+  provenanceBatch.phase = provenanceBatch.stopRequested ? '已停止（已完成的结果已保存，可稍后继续）' : '完成';
+}
+
+app.post('/api/provenance/batch/start', wrap(async (req, res) => {
+  if (provenanceBatch.running) {
+    return fail(res, 409, '已有批量搜源任务正在进行，请先停止或等待完成');
+  }
+  const raw = (req.body && req.body.paths) || [];
+  if (!Array.isArray(raw) || raw.length === 0) return fail(res, 400, '未指定要检索的图片');
+  const paths = [...new Set(raw.map((v) => normalizeRelInput(v)).filter(Boolean))];
+  if (!paths.length) return fail(res, 400, '未指定要检索的图片');
+  if (paths.length > 5000) return fail(res, 400, '单次最多 5000 张，请分批检索');
+  for (const rel of paths) {
+    if (!safeJoinImage(cfg, rel)) return fail(res, 400, `非法路径：${rel}`);
+  }
+  await getIndex();
+  const skipCached = req.body && req.body.skipCached !== false;
+  const force = !!(req.body && req.body.force);
+  const rawDelay = Number(req.body && req.body.delay);
+  const delay = Number.isFinite(rawDelay)
+    ? Math.max(2000, Math.min(30000, Math.round(rawDelay)))
+    : 7500;
+  const state = reverseSearch.loadState(cfg);
+
+  let indexChanged = false;
+  const items = [];
+  for (const rel of paths) {
+    let it = index.items[rel];
+    if (!it) {
+      try {
+        it = await dedup.refreshItem(cfg, rel, null, { needCrops: false });
+        dedup.setIndexItem(index, rel, it);
+        indexChanged = true;
+      } catch (e) { continue; } // 文件不存在/读不了，跳过
+    }
+    if (!it.md5) continue;
+    const cached = state.items[it.md5];
+    const usableCache = !force && skipCached && cached && cached.searchedAt && !cached.error &&
+      Array.isArray(cached.results);
+    if (usableCache) {
+      const trimmed = cached.results.slice(0, 3).map(trimSauceResult);
+      items.push({
+        rel, md5: it.md5, status: 'cached', results: trimmed, best: trimmed[0] || null, error: ''
+      });
+    } else {
+      items.push({ rel, md5: it.md5, status: 'pending', results: [], best: null, error: '' });
+    }
+  }
+  if (indexChanged) await dedup.saveIndex(cfg, index);
+  if (!items.length) return fail(res, 400, '没有可检索的图片（均缺少指纹或不在图库）');
+
+  const cachedCount = items.filter((it) => it.status === 'cached').length;
+  const pending = items.filter((it) => it.status === 'pending');
+  Object.assign(provenanceBatch, {
+    id: `prov-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+    running: false,
+    stopRequested: false,
+    total: items.length,
+    done: cachedCount,
+    matched: items.filter((it) => it.status === 'cached' && it.best).length,
+    noResult: items.filter((it) => it.status === 'cached' && !it.best).length,
+    failed: 0,
+    cached: cachedCount,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    phase: pending.length ? '准备检索…' : '全部命中缓存',
+    current: '',
+    error: '',
+    items
+  });
+  if (pending.length) {
+    provenanceBatch.running = true;
+    // 后台串行执行，不阻塞请求；前端轮询 /status 获取进度
+    runProvenanceBatch(delay).catch((e) => {
+      logError('provenanceBatch', e);
+      provenanceBatch.running = false;
+      provenanceBatch.finishedAt = Date.now();
+      provenanceBatch.error = e && e.message ? e.message : String(e);
+      provenanceBatch.phase = '异常终止';
+    });
+  }
+  ok(res, { ...provenanceBatchSnapshot(), pending: pending.length });
+}));
+
+app.get('/api/provenance/batch/status', wrap(async (req, res) => {
+  ok(res, provenanceBatchSnapshot());
+}));
+
+app.post('/api/provenance/batch/stop', wrap(async (req, res) => {
+  if (provenanceBatch.running) {
+    provenanceBatch.stopRequested = true;
+    provenanceBatch.phase = '正在停止…';
+  }
+  ok(res, provenanceBatchSnapshot());
+}));
+
+/**
+ * 把批量检索结果写回标注（只填空字段 + 追加证据备注）。
+ * 结果以服务端已保存的检索结果为准（批次内存优先，其次状态文件），
+ * 前端只传 rel + 结果下标，不能塞入任意内容。
+ */
+app.post('/api/provenance/batch/apply', wrap(async (req, res) => {
+  const body = req.body || {};
+  const list = Array.isArray(body.items) ? body.items : (body.rel ? [{ rel: body.rel, index: body.index }] : []);
+  if (!list.length) return fail(res, 400, '未指定要写回的图片');
+  if (list.length > 500) return fail(res, 400, '一次最多写回 500 张');
+  await getIndex();
+  const state = reverseSearch.loadState(cfg);
+  const results = [];
+  let changedCount = 0;
+  let saved = false;
+  for (const entry of list) {
+    const rel = normalizeRelInput(entry && entry.rel);
+    if (!rel) { results.push({ rel: '', ok: false, error: '缺少图片路径' }); continue; }
+    if (!safeJoinImage(cfg, rel)) { results.push({ rel, ok: false, error: '非法路径' }); continue; }
+    const md5 = (index.items[rel] || {}).md5;
+    if (!md5) { results.push({ rel, ok: false, error: '图片不在图库索引中' }); continue; }
+    let candidates = null;
+    const memItem = provenanceBatch.items.find((it) => it.rel === rel && Array.isArray(it.results) && it.results.length);
+    if (memItem) candidates = memItem.results;
+    else if (state.items[md5] && Array.isArray(state.items[md5].results) && state.items[md5].results.length) {
+      candidates = state.items[md5].results.map(trimSauceResult);
+    }
+    if (!candidates || !candidates.length) {
+      results.push({ rel, ok: false, error: '这张图还没有可写回的检索结果' });
+      continue;
+    }
+    const idx = Math.max(0, Math.min(candidates.length - 1, Number(entry && entry.index) || 0));
+    const best = candidates[idx];
+    try {
+      const out = reverseSearch.applyCandidate(md5, rel, best);
+      if (out.changed) { changedCount += 1; saved = true; }
+      results.push({ rel, ok: true, changed: out.changed, patch: out.patch || {}, similarity: best.similarity });
+    } catch (e) {
+      results.push({ rel, ok: false, error: e.message || '写回失败' });
+    }
+  }
+  if (saved) {
+    await metadata.save();
+    schedulePublishPublic();
+    await history.record(cfg, 'metadata', `批量搜源写回标注 ${changedCount} 张`, { updated: changedCount });
+  }
+  ok(res, { updated: changedCount, items: results });
+}));
+
 /* ---------- 后台任务与整库快照 ---------- */
 
 const jobs = new Map();
@@ -2492,6 +2762,30 @@ app.post('/api/duplicates/scan-one', wrap(async (req, res) => {
 }));
 
 /* ---------- 库内找相似：从一张图出发，查全库相似 / 同系列图片 ---------- */
+
+/** 把库内路径补全为相似结果渲染所需的图片信息（/api/similar 与外部反查共用） */
+function enrichSimilarLibraryItem(item) {
+  const it = index.items[item.rel] || {};
+  return {
+    ...item,
+    name: path.basename(item.rel),
+    w: Number(it.w) || 0,
+    h: Number(it.h) || 0,
+    size: Number(it.size) || 0,
+    sizeText: storage.humanSize(it.size),
+    mtime: Number(it.mtime) || 0,
+    category: storage.categoryOf(item.rel, cfg),
+    orientation: dedup.orientationOfItem({ rel: item.rel, ...it }, cfg)
+  };
+}
+
+function normalizeSimilarThreshold(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n)
+    ? Math.max(1, Math.min(24, Math.round(n)))
+    : (Number(cfg.dedup.hammingThreshold) || 5);
+}
+
 app.post('/api/similar', wrap(async (req, res) => {
   await getIndex();
   const rel = normalizeRelInput(req.body && req.body.rel);
@@ -2516,10 +2810,7 @@ app.post('/api/similar', wrap(async (req, res) => {
   }
 
   // 相似阈值：前端可选严格/标准/宽松，限定在安全范围；缺省沿用查重设置
-  const rawThreshold = Number(req.body && req.body.threshold);
-  const threshold = Number.isFinite(rawThreshold)
-    ? Math.max(1, Math.min(24, Math.round(rawThreshold)))
-    : (Number(cfg.dedup.hammingThreshold) || 5);
+  const threshold = normalizeSimilarThreshold(req.body && req.body.threshold);
   const cropThreshold = Number(cfg.dedup.cropThreshold) || 5;
 
   // 复用查重同一套判定（整图 dHash / 局部裁切 / NCC / 同图异字），放宽返回条数
@@ -2527,27 +2818,12 @@ app.post('/api/similar', wrap(async (req, res) => {
     cfg, cropThreshold, item: fresh, limit: 60
   });
 
-  /** 把路径补全为前端渲染所需的图片信息 */
-  const enrich = (item) => {
-    const it = index.items[item.rel] || {};
-    return {
-      ...item,
-      name: path.basename(item.rel),
-      w: Number(it.w) || 0,
-      h: Number(it.h) || 0,
-      size: Number(it.size) || 0,
-      sizeText: storage.humanSize(it.size),
-      mtime: Number(it.mtime) || 0,
-      category: storage.categoryOf(item.rel, cfg),
-      orientation: dedup.orientationOfItem({ rel: item.rel, ...it }, cfg)
-    };
-  };
   const exact = (cmp.exact || [])
     .filter((r) => r && r !== rel)
-    .map((r) => enrich({ rel: r, match: 'exact', via: 'md5', distance: 0, score: 1 }));
+    .map((r) => enrichSimilarLibraryItem({ rel: r, match: 'exact', via: 'md5', distance: 0, score: 1 }));
   const similar = (cmp.similar || [])
     .filter((x) => x && x.rel && x.rel !== rel)
-    .map((x) => enrich({ ...x, match: 'similar' }));
+    .map((x) => enrichSimilarLibraryItem({ ...x, match: 'similar' }));
 
   ok(res, {
     target: {
@@ -2567,6 +2843,154 @@ app.post('/api/similar', wrap(async (req, res) => {
     similar,
     total: exact.length + similar.length
   });
+}));
+
+/* ---------- 任意图片反查库内：拖入 / 粘贴 / URL 图片，查库内是否已有重复或相似 ---------- */
+
+/**
+ * 计算一张外部查询图的指纹并在全库比对。
+ * 复用查重同一套引擎（MD5 完全重复 / dHash / 局部裁切 / NCC / 同图异字），
+ * ignoreScope=true 允许跨全部分类与表情包主题比对（外部图片没有目录归属）。
+ */
+async function queryLibraryByBuffer(buffer, thresholdRaw, name = 'query-image', size = 0) {
+  if (!buffer || !buffer.length) { const e = new Error('查询图片内容为空'); e.status = 400; throw e; }
+  let meta;
+  try {
+    meta = await sharp(buffer, { limitInputPixels: false }).metadata();
+  } catch (e) {
+    const err = new Error('无法识别为图片（仅支持常见静态/动图格式）');
+    err.status = 400;
+    throw err;
+  }
+  let w = Number(meta.width) || 0;
+  let h = Number(meta.height) || 0;
+  if (meta.orientation >= 5 && meta.orientation <= 8) [w, h] = [h, w];
+  const md5 = dedup.md5Of(buffer);
+  const dhash = await dedup.dhashOf(buffer).catch(() => '');
+  if (!md5 || !dhash) { const e = new Error('无法计算图片指纹'); e.status = 400; throw e; }
+  // 壁纸类查询图补局部裁切指纹：跨方向/二次裁切也能被识别
+  let cropData = null;
+  try { cropData = await dedup.cropHashesOf(buffer, cfg); } catch (e) { /* 个别格式裁切指纹失败不阻断 dHash 比对 */ }
+  await getIndex();
+  const threshold = normalizeSimilarThreshold(thresholdRaw);
+  const cropThreshold = Number(cfg.dedup.cropThreshold) || 5;
+  // 伪路径放在壁纸目录下：让裁切/NCC 通道识别为壁纸；ignoreScope 跳过表情包目录作用域限制
+  const pseudoRel = `${cfg.classify.wallpaperDir}/heng/__query__`;
+  const item = {
+    rel: pseudoRel, md5, dhash, w, h,
+    chash: cropData && cropData.chash,
+    crops: cropData && cropData.crops,
+    cropVersion: cropData && cropData.cropVersion,
+    thumb: cropData && cropData.thumb,
+    rowProf: cropData && cropData.rowProf,
+    colProf: cropData && cropData.colProf
+  };
+  const cmp = dedup.compareAgainstLibrary(index, md5, dhash, threshold, {
+    cfg, cropThreshold, item, limit: 60, ignoreScope: true
+  });
+  const exact = (cmp.exact || [])
+    .filter(Boolean)
+    .map((r) => enrichSimilarLibraryItem({ rel: r, match: 'exact', via: 'md5', distance: 0, score: 1 }));
+  const similar = (cmp.similar || [])
+    .filter((x) => x && x.rel)
+    .map((x) => enrichSimilarLibraryItem({ ...x, match: 'similar' }));
+  return {
+    target: {
+      name: String(name || 'query-image').slice(0, 200),
+      w, h,
+      size: Number(size) || buffer.length,
+      sizeText: storage.humanSize(Number(size) || buffer.length),
+      md5,
+      format: String(meta.format || '').toLowerCase()
+    },
+    threshold,
+    cropThreshold,
+    exact,
+    similar,
+    total: exact.length + similar.length,
+    scanned: Object.keys(index.items).length
+  };
+}
+
+// 单文件上传中间件：字段名固定为 file，阈值等参数走表单字段 threshold
+const queryMiddleware = multer({
+  storage: uploadDiskStorage,
+  limits: { files: 1, fileSize: uploadLimits.fileSize }
+}).single('file');
+
+function queryFileHandler(req, res) {
+  return new Promise((resolve, reject) => {
+    queryMiddleware(req, res, (err) => {
+      if (err) {
+        const msg = /LIMIT_FILE_SIZE/.test(err.code || '') ? `单个文件不能超过 ${cfg.upload.maxFileMB} MB`
+          : err.message;
+        fail(res, 400, msg);
+        return resolve();
+      }
+      handleQueryFile(req, res).then(resolve, reject);
+    });
+  });
+}
+
+async function handleQueryFile(req, res) {
+  const tmpPath = req.file && req.file.path;
+  try {
+    if (!req.file) return fail(res, 400, '未收到要反查的图片文件');
+    const buffer = await fsp.readFile(tmpPath);
+    const rawName = String((req.body && req.body.name) || req.file.originalname || 'query-image').slice(0, 200);
+    const out = await queryLibraryByBuffer(buffer, req.body && req.body.threshold, rawName, buffer.length);
+    ok(res, out);
+  } catch (e) {
+    return fail(res, e.status || 400, e.message || '反查失败');
+  } finally {
+    if (tmpPath) await fsp.unlink(tmpPath).catch(() => {});
+  }
+}
+
+app.post('/api/similar/query', wrap(queryFileHandler));
+
+// URL 图片反查：服务端下载后按同样方式指纹比对（限制为 http/https 且拒绝内网地址）
+app.post('/api/similar/query-url', wrap(async (req, res) => {
+  const raw = String((req.body && req.body.url) || '').trim();
+  let u;
+  try { u = new URL(raw); } catch (e) { return fail(res, 400, 'URL 格式不正确'); }
+  if (!['http:', 'https:'].includes(u.protocol)) return fail(res, 400, '仅支持 http/https URL');
+  if (isPrivateHost(u.hostname)) return fail(res, 400, '不允许查询本机或内网地址');
+
+  const maxBytes = (Number(cfg.upload.maxFileMB) || 60) * 1024 * 1024;
+  let response;
+  try {
+    response = await fetch(u, {
+      signal: AbortSignal.timeout(60000),
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        'Accept': 'image/*,*/*;q=0.8'
+      }
+    });
+  } catch (e) {
+    return fail(res, 502, `下载失败：${e.message}`);
+  }
+  if (!response.ok) return fail(res, 502, `下载失败（HTTP ${response.status}）`);
+  const ctype = String(response.headers.get('content-type') || '').toLowerCase();
+  // 明确是网页/文本时直接拒绝，省得下载一整页 HTML 再识别失败
+  if (ctype && !ctype.startsWith('image/') && /^(text\/|application\/(json|xml|xhtml))/.test(ctype)) {
+    return fail(res, 415, '该地址返回的不是图片');
+  }
+  const len = Number(response.headers.get('content-length') || 0);
+  if (len > maxBytes) return fail(res, 413, `文件超过 ${cfg.upload.maxFileMB} MB`);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!buffer.length) return fail(res, 400, '下载内容为空');
+  if (buffer.length > maxBytes) return fail(res, 413, `文件超过 ${cfg.upload.maxFileMB} MB`);
+
+  let base = 'url-image';
+  try { base = decodeURIComponent(path.basename(u.pathname)) || base; } catch (e) { /* 保留默认名 */ }
+  try {
+    const out = await queryLibraryByBuffer(buffer, req.body && req.body.threshold, base, buffer.length);
+    ok(res, out);
+  } catch (e) {
+    return fail(res, e.status || 400, e.message || '反查失败');
+  }
 }));
 
 /* ---------- 查重手动忽略 ---------- */
@@ -2663,16 +3087,23 @@ app.post('/api/convert', wrap(async (req, res) => {
         colProf: cropData && cropData.colProf
       });
 
-      // 替换原图：原文件移入回收站（可恢复），并从索引移除
+      // 替换原图：原文件移入回收站（可恢复），并从索引移除；记录批次供历史一键撤销
       let trashed = false;
+      let trashBatchId = '';
+      let trashFlat = '';
       if (replaceOriginal) {
         dedup.deleteIndexItem(index, rel);
-        await storage.moveToTrash(cfg, [rel]);
+        const trashRes = await storage.moveToTrash(cfg, [rel]);
+        const movedEntry = (trashRes.moved || []).find((m) => !m.error);
+        if (!movedEntry) throw new Error('原图移入回收站失败，未执行替换');
         trashed = true;
+        trashBatchId = trashRes.batchId;
+        trashFlat = movedEntry.flat;
       }
       results.push({
         rel, ok: true, newRel, converted: processed.converted,
         notice: processed.notice || '', trashed, oldMd5, newMd5: md5,
+        ...(trashed ? { trashBatchId, trashFlat } : {}),
         url: safeLink(newRel, chosenLinkType)
       });
     } catch (e) {
@@ -2683,9 +3114,18 @@ app.post('/api/convert', wrap(async (req, res) => {
   if (results.some((r) => r.ok)) await dedup.saveIndex(cfg, index);
   if (metaCopied > 0) { await metadata.save(); schedulePublishPublic(); }
   const convOk = results.filter((r) => r.ok && !r.skipped).length;
+  const undoItems = results
+    .filter((r) => r.ok && !r.skipped && r.newRel)
+    .map((r) => ({
+      rel: r.rel, newRel: r.newRel, trashed: !!r.trashed,
+      ...(r.trashed ? { trashBatchId: r.trashBatchId, trashFlat: r.trashFlat } : {})
+    }));
   await history.record(cfg, 'convert',
     `批量转换 ${convOk} 张为 ${target.toUpperCase()}${replaceOriginal ? '（原图已入回收站）' : ''}`,
-    { target, ok: convOk, skipped: results.filter((r) => r.skipped).length, failed: results.filter((r) => !r.ok).length });
+    {
+      target, ok: convOk, skipped: results.filter((r) => r.skipped).length, failed: results.filter((r) => !r.ok).length,
+      ...(undoItems.length ? { undo: { kind: 'convert', replaceOriginal: !!replaceOriginal, items: undoItems } } : {})
+    });
   ok(res, { results });
 }));
 
@@ -2787,12 +3227,23 @@ app.post('/api/rotate', wrap(async (req, res) => {
   const deg = Number(angle);
   if (![90, -90, 180].includes(deg)) return fail(res, 400, '旋转角度无效（仅支持 90° / -90° / 180°）');
 
-  // 旋转后可能移动分类并重新分配编号，与上传/转换共用同一把编号锁
-  const results = await withProcessLock(() => rotate.rotateImages(cfg, index, paths, {
-    angle: deg,
-    reclassify: reclassify !== false,
-    quality: cfg.upload.quality
-  }));
+  // 旋转前先备份原图原始字节，供操作历史"撤销"把图片还原回来
+  const backup = undoBackup.createSession(cfg, 'rotate');
+  let results;
+  try {
+    // 旋转后可能移动分类并重新分配编号，与上传/转换共用同一把编号锁
+    results = await withProcessLock(() => rotate.rotateImages(cfg, index, paths, {
+      angle: deg,
+      reclassify: reclassify !== false,
+      quality: cfg.upload.quality,
+      backupOriginal: async (info) => {
+        await backup.add(info.rel, info.buffer, { newRel: info.newRel, moved: !!info.moved });
+      }
+    }));
+  } catch (e) {
+    await backup.abort();
+    throw e;
+  }
 
   const okResults = results.filter((r) => r.ok && !r.skipped);
   if (okResults.length > 0) {
@@ -2803,13 +3254,24 @@ app.post('/api/rotate', wrap(async (req, res) => {
     if (metaCopied > 0) { await metadata.save(); schedulePublishPublic(); }
     if (okResults.some((r) => r.moved)) await dedup.pruneIgnorePairs(cfg, index);
   }
+  // 只保留真正旋转成功的项（失败的项原图未变，不能混进撤销清单）
+  const okByRel = new Map(okResults.map((r) => [r.rel, r]));
+  backup.retain((entry) => {
+    const r = okByRel.get(entry.rel);
+    return !!r && r.newRel === entry.newRel;
+  });
+  const undoId = okResults.length ? await backup.finalize({ angle: deg }) : null;
+  if (!undoId) await backup.abort();
   const movedN = okResults.filter((r) => r.moved).length;
   const skippedN = results.filter((r) => r.skipped).length;
   const failedN = results.filter((r) => !r.ok).length;
   const angleLabel = deg === 90 ? '顺时针 90°' : deg === -90 ? '逆时针 90°' : '180°';
   await history.record(cfg, 'rotate',
     `旋转 ${okResults.length} 张（${angleLabel}）${movedN ? ` · ${movedN} 张已归类` : ''}${skippedN ? ` · 跳过 ${skippedN} 张` : ''}${failedN ? ` · 失败 ${failedN} 张` : ''}`,
-    { angle: deg, ok: okResults.length, moved: movedN, skipped: skippedN, failed: failedN });
+    {
+      angle: deg, ok: okResults.length, moved: movedN, skipped: skippedN, failed: failedN,
+      ...(undoId ? { undo: { kind: 'rotate', id: undoId } } : {})
+    });
   ok(res, { results });
 }));
 
@@ -3597,7 +4059,10 @@ app.post('/api/rename-theme', wrap(async (req, res) => {
   const result = await organize.renameTheme(cfg, index, from, to);
   await dedup.saveIndex(cfg, index);
   await dedup.pruneIgnorePairs(cfg, index); // 主题路径已变，清理含失效路径的忽略对
-  await history.record(cfg, 'rename-theme', `表情包主题改名：${from} → ${to}`);
+  await history.record(cfg, 'rename-theme', `表情包主题改名：${from} → ${to}`, {
+    from, to, count: result.count,
+    undo: { kind: 'rename-theme', from, to }
+  });
   ok(res, result);
 }));
 
@@ -3682,6 +4147,166 @@ app.post('/api/undo/rename', wrap(async (req, res) => {
   await dedup.pruneIgnorePairs(cfg, index);
   await history.record(cfg, 'undo', `撤销重命名/移动 ${pairs.length} 张`, undoOf ? { undoOf } : null);
   ok(res, { restored: pairs.length });
+}));
+
+/* ---------- 撤销：旋转 / 格式转换 / 主题改名 ----------
+ * 回滚数据由服务端在记录历史时自行保存（历史记录里的 detail.undo），
+ * 前端只传 undoOf（被撤销那条历史的 ts），不依赖前端回传的映射。 */
+
+/** 读取一条待撤销的历史记录并校验类型，失败时已写好响应并返回 null */
+async function readUndoEntry(res, undoOf, type) {
+  if (!undoOf) { fail(res, 400, '缺少撤销记录标识'); return null; }
+  const en = await history.find(cfg, undoOf);
+  if (!en || en.type !== type) { fail(res, 404, '找不到对应的操作记录'); return null; }
+  return en;
+}
+
+// 撤销旋转：把备份的原始字节写回操作前路径，移除旋转后产生的新路径
+app.post('/api/undo/rotate', wrap(async (req, res) => {
+  const undoOf = Number(req.body && req.body.undoOf) || 0;
+  const en = await readUndoEntry(res, undoOf, 'rotate');
+  if (!en) return;
+  const undo = en.detail && en.detail.undo;
+  if (!undo || undo.kind !== 'rotate' || !undo.id) {
+    return fail(res, 400, '这条旋转记录没有备份（旧版本记录不支持撤销）');
+  }
+  let manifest;
+  try { manifest = await undoBackup.loadManifest(cfg, undo.id); }
+  catch (e) { return fail(res, 404, e.message || '旋转备份不存在或已清理'); }
+  const entries = (manifest.files || []).filter((e) => e && e.rel && e.file);
+  if (!entries.length) return fail(res, 400, '旋转备份为空，无法撤销');
+
+  await getIndex();
+  // 预检：旋转后的当前文件必须存在；跨路径旋转时旧路径不能被其他文件占用
+  const prepared = [];
+  for (const e of entries) {
+    const oldRel = normalizeRelInput(e.rel);
+    const newRel = normalizeRelInput(e.newRel || e.rel);
+    const oldAbs = safeJoinImage(cfg, oldRel);
+    const newAbs = safeJoinImage(cfg, newRel);
+    if (!oldAbs || !newAbs) return fail(res, 400, '旋转备份包含非法路径');
+    const curSt = await fsp.stat(newAbs).catch(() => null);
+    if (!curSt || !curSt.isFile()) return fail(res, 409, `旋转后的文件不存在（可能已移动或删除）：${newRel}`);
+    if (newRel !== oldRel) {
+      const oldSt = await fsp.stat(oldAbs).catch(() => null);
+      if (oldSt) return fail(res, 409, `原路径已被其他文件占用，无法撤销：${oldRel}`);
+    }
+    let buffer;
+    try { buffer = await undoBackup.readFileBuffer(cfg, undo.id, e.file); }
+    catch (err) { return fail(res, 409, `原图备份已丢失，无法撤销：${oldRel}`); }
+    prepared.push({ oldRel, newRel, oldAbs, newAbs, buffer });
+  }
+
+  await withProcessLock(async () => {
+    // 先把全部备份写到临时文件，再统一 rename 到目标位置，尽量避免中途失败留下半成品
+    for (const p of prepared) {
+      await fsp.mkdir(path.dirname(p.oldAbs), { recursive: true });
+      await fsp.writeFile(`${p.oldAbs}.undo.tmp`, p.buffer);
+    }
+    for (const p of prepared) {
+      await fsp.rename(`${p.oldAbs}.undo.tmp`, p.oldAbs);
+    }
+    for (const p of prepared) {
+      if (p.newRel !== p.oldRel) await fsp.unlink(p.newAbs).catch(() => {});
+    }
+  }).catch(async (e) => {
+    for (const p of prepared) await fsp.unlink(`${p.oldAbs}.undo.tmp`).catch(() => {});
+    throw e;
+  });
+
+  const scan = await dedup.scanLibrary(cfg, { deep: false });
+  index.items = scan.items;
+  await dedup.saveIndex(cfg, index);
+  await dedup.pruneIgnorePairs(cfg, index);
+  await history.record(cfg, 'undo', `撤销旋转 ${prepared.length} 张`, { undoOf });
+  await undoBackup.remove(cfg, undo.id);
+  ok(res, { restored: prepared.length });
+}));
+
+// 撤销格式转换：恢复原图（若已入回收站）并把转换出的新文件移入回收站
+app.post('/api/undo/convert', wrap(async (req, res) => {
+  const undoOf = Number(req.body && req.body.undoOf) || 0;
+  const en = await readUndoEntry(res, undoOf, 'convert');
+  if (!en) return;
+  const undo = en.detail && en.detail.undo;
+  if (!undo || undo.kind !== 'convert' || !Array.isArray(undo.items) || !undo.items.length) {
+    return fail(res, 400, '这条转换记录没有可撤销的数据（旧版本记录不支持撤销）');
+  }
+  await getIndex();
+
+  const prepared = [];
+  for (const raw of undo.items) {
+    const rel = normalizeRelInput(raw && raw.rel);
+    const newRel = normalizeRelInput(raw && raw.newRel);
+    const abs = safeJoinImage(cfg, rel);
+    const newAbs = safeJoinImage(cfg, newRel);
+    if (!rel || !newRel || !abs || !newAbs) return fail(res, 400, '转换记录包含非法路径');
+    const st = await fsp.stat(newAbs).catch(() => null);
+    if (!st || !st.isFile()) return fail(res, 409, `转换出的文件不存在（可能已移动或删除）：${newRel}`);
+    let trash = null;
+    if (raw.trashed) {
+      const batchId = String(raw.trashBatchId || '');
+      const flat = String(raw.trashFlat || '');
+      if (!/^[\w-]+$/.test(batchId) || !flat || flat !== path.basename(flat)) {
+        return fail(res, 409, `缺少原图的回收站记录，无法撤销：${rel}`);
+      }
+      const trashAbs = path.join(cfg._paths.trashDir, batchId, flat);
+      const trashSt = await fsp.stat(trashAbs).catch(() => null);
+      if (!trashSt || !trashSt.isFile()) {
+        return fail(res, 409, `原图已不在回收站（可能已清理），无法撤销：${rel}`);
+      }
+      trash = { batchId, flat };
+    }
+    prepared.push({ rel, newRel, abs, newAbs, trash });
+  }
+
+  const restored = [];
+  const precheckRenamed = [];
+  await withProcessLock(async () => {
+    // 1) 先把移入回收站的原图恢复回原来的位置（被占用时 storage 会自动改号，不覆盖现有图）
+    for (const p of prepared) {
+      if (!p.trash) continue;
+      const r = await storage.restoreFromTrash(cfg, p.trash.batchId, p.trash.flat);
+      restored.push({ rel: p.rel, finalRel: r.rel, renamed: !!r.renamed });
+      if (r.renamed) precheckRenamed.push(`${p.rel} → ${r.rel}`);
+    }
+    // 2) 把转换出的新文件整批移入回收站（可恢复，不物理删除）
+    const newRels = [...new Set(prepared.map((p) => p.newRel))];
+    const trashRes = await storage.moveToTrash(cfg, newRels);
+    const failed = (trashRes.moved || []).filter((m) => m.error);
+    if (failed.length) throw new Error(`部分转换文件移入回收站失败：${failed[0].rel}（${failed[0].error}）`);
+  });
+
+  const scan = await dedup.scanLibrary(cfg, { deep: false });
+  index.items = scan.items;
+  await dedup.saveIndex(cfg, index);
+  await dedup.pruneIgnorePairs(cfg, index);
+  const note = restored.length ? `，恢复原图 ${restored.length} 张` : '';
+  await history.record(cfg, 'undo',
+    `撤销格式转换 ${prepared.length} 张${note}（转换结果已移入回收站）${precheckRenamed.length ? ` · ${precheckRenamed.length} 张原图改号` : ''}`,
+    { undoOf });
+  ok(res, { restored: restored.length, trashed: prepared.length, renamed: precheckRenamed });
+}));
+
+// 撤销表情包主题改名：把主题目录名改回旧名
+app.post('/api/undo/rename-theme', wrap(async (req, res) => {
+  const undoOf = Number(req.body && req.body.undoOf) || 0;
+  const en = await readUndoEntry(res, undoOf, 'rename-theme');
+  if (!en) return;
+  const undo = (en.detail && en.detail.undo) || en.detail || {};
+  const from = String(undo.from || '');
+  const to = String(undo.to || '');
+  if (!from || !to) return fail(res, 400, '这条主题改名记录缺少旧/新主题名');
+  let result;
+  try {
+    result = await withProcessLock(() => organize.renameTheme(cfg, index, to, from));
+  } catch (e) {
+    return fail(res, 409, `无法撤销主题改名：${e.message || e}`);
+  }
+  await dedup.saveIndex(cfg, index);
+  await dedup.pruneIgnorePairs(cfg, index);
+  await history.record(cfg, 'undo', `撤销主题改名：${to} → ${from}`, { undoOf });
+  ok(res, result);
 }));
 
 /* ---------- 设置（持久化到 config.json 的白名单字段） ---------- */

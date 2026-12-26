@@ -86,4 +86,25 @@ async function list(cfg, limit = 200, offset = 0) {
   return { entries, total };
 }
 
-module.exports = { record, list, MAX_READ };
+/**
+ * 按时间戳精确查找一条历史记录（供撤销接口在服务端读取自己的回滚数据，
+ * 不信任前端回传的映射）。当前文件与轮转备份 .1 都会查找，找不到返回 null。
+ */
+async function find(cfg, ts) {
+  const target = Number(ts);
+  if (!target) return null;
+  for (const file of [historyFile(cfg), `${historyFile(cfg)}.1`]) {
+    let raw;
+    try { raw = await fsp.readFile(file, 'utf8'); } catch (e) { continue; }
+    const lines = raw.split('\n').filter((l) => l.trim());
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const e = JSON.parse(lines[i]);
+        if (e && Number(e.ts) === target) return e;
+      } catch (e) { /* 跳过损坏行 */ }
+    }
+  }
+  return null;
+}
+
+module.exports = { record, list, find, MAX_READ };

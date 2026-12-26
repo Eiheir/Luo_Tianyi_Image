@@ -1429,3 +1429,193 @@
 @media (max-width: 760px) {
   .meta-stats-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------------- 智能集合（筛选方案） ---------------- */
+.collection-note { margin: 0 0 10px; font-size: 11.5px; line-height: 1.55; }
+.collection-main { min-width: 0; }
+.collection-row .collection-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.collection-count {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text2);
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: rgba(127, 127, 127, .12);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- 批量以图搜源 ---------------- */
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text2);
+}
+.batch-source-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+}
+.batch-source-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+.batch-progress-track {
+  width: 220px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, .16);
+  overflow: hidden;
+}
+.batch-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 4px;
+  background: var(--primary);
+  transition: width .25s;
+}
+.batch-source-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 56vh;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+}
+.batch-src-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.batch-src-row > img {
+  width: 52px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+.batch-src-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.batch-src-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-src-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text2);
+}
+.batch-src-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.batch-src-actions select { max-width: 230px; }
+.batch-src-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, .12);
+  white-space: nowrap;
+}
+.batch-src-status.ok { color: var(--ok); background: rgba(46, 160, 67, .12); }
+.batch-src-status.err { color: var(--danger); background: rgba(220, 53, 69, .10); }
+.batch-src-status.run { color: var(--primary-text); background: rgba(102, 204, 255, .14); }
+.batch-src-empty,
+.batch-src-more {
+  padding: 18px 4px;
+  text-align: center;
+  color: var(--text2);
+  font-size: 12px;
+}
+.batch-src-link {
+  color: var(--primary-text);
+  word-break: break-all;
+}
+
+/* ---------------- 反查库内 ---------------- */
+.query-drop {
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  padding: 20px 14px;
+  text-align: center;
+  background: var(--bg);
+  cursor: pointer;
+  margin-bottom: 10px;
+  transition: border-color .15s, background .15s;
+}
+.query-drop.dragover {
+  border-color: var(--primary);
+  background: rgba(102, 204, 255, .08);
+}
+.query-drop-inner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text2);
+}
+.query-url-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.query-url-row .search { flex: 1; }
+.query-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  font-size: 11.5px;
+  color: var(--text2);
+}
+.query-busy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 8px;
+  justify-content: center;
+  color: var(--text2);
+  font-size: 12.5px;
+}
+.query-error {
+  padding: 18px 8px;
+  text-align: center;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+@media (max-width: 760px) {
+  .collection-row { flex-wrap: wrap; }
+  .batch-src-row { flex-wrap: wrap; }
+  .batch-src-actions { width: 100%; justify-content: flex-end; }
+}

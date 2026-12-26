@@ -429,10 +429,12 @@
   if (libHint && !libHint.dataset.syntaxHint) {
     libHint.dataset.syntaxHint = '1';
     libHint.insertAdjacentHTML('beforeend',
-      '；搜索框支持多条件语法，如 <span class="tag-hint">tag:标签</span>、<span class="tag-hint">author:作者</span>、<span class="tag-hint">size:&gt;5mb</span>，多个条件用空格分隔（聚焦搜索框查看全部语法与最近搜索）');
+      '；搜索框支持多条件语法，如 <span class="tag-hint">tag:标签</span>、<span class="tag-hint">author:作者</span>、<span class="tag-hint">size:&gt;5mb</span>、<span class="tag-hint">ratio:16:9</span>、<span class="tag-hint">color:蓝色</span>，多个条件用空格分隔（聚焦搜索框查看全部语法与最近搜索）');
   }
 
-  /* ---------------- 筛选方案 ---------------- */
+  /* ---------------- 智能集合（筛选方案） ----------------
+   * 保存当前全部筛选条件（含搜索语法与多色组合），集合是动态的：
+   * 每次打开面板会按当前图库重新计算命中数量，图片增删后自动更新。 */
   function snapshot() {
     return {
       dir: state.dir,
@@ -443,7 +445,13 @@
       month: state.month,
       sort: state.sort,
       tagFilter: state.tagFilter,
-      metaFilter: state.metaFilter
+      metaFilter: state.metaFilter,
+      colorFilter: state.colorFilter,
+      colorCombo: {
+        include: [...(state.colorCombo.include || [])],
+        exclude: [...(state.colorCombo.exclude || [])],
+        mode: state.colorCombo.mode === 'all' ? 'all' : 'any'
+      }
     };
   }
 
@@ -459,32 +467,85 @@
     if (f.metaFilter === 'tagged') bits.push('已标注作者/出处');
     if (f.metaFilter === 'partial') bits.push('有部分标注信息');
     if (f.metaFilter === 'untagged') bits.push('完全未标注');
+    if (f.colorFilter) bits.push(`主色:${COLOR_LABELS[f.colorFilter] || f.colorFilter}`);
+    const combo = f.colorCombo;
+    if (combo && ((combo.include && combo.include.length) || (combo.exclude && combo.exclude.length))) {
+      const parts = [];
+      if (combo.include && combo.include.length) {
+        parts.push(`${combo.mode === 'all' ? '同时' : '任一'} ${combo.include.map((x) => COLOR_LABELS[x] || x).join('+')}`);
+      }
+      if (combo.exclude && combo.exclude.length) {
+        parts.push(`排除 ${combo.exclude.map((x) => COLOR_LABELS[x] || x).join('/')}`);
+      }
+      bits.push(parts.join(' · '));
+    }
     if (!bits.length) return '全部图片';
     return bits.join(' · ');
+  }
+
+  /** 按当前图库动态统计一个筛选方案的命中数量（不改动当前 state） */
+  function collectionCount(f) {
+    let rows = state.libAll.filter((r) => rowMatchesFilters(r, { filter: f }));
+    const combo = f.colorCombo;
+    const hasCombo = combo && ((combo.include && combo.include.length) || (combo.exclude && combo.exclude.length));
+    if (f.colorFilter || hasCombo) rows = rows.filter((r) => rowMatchesColor(r, f));
+    return rows.length;
+  }
+
+  /** 把集合里的筛选条件恢复到当前 state（缺省字段用默认值，兼容旧版本保存的方案） */
+  function applyCollectionFilter(f) {
+    const src = f || {};
+    state.dir = src.dir || '';
+    state.format = src.format || 'all';
+    state.keyword = src.keyword || '';
+    state.minSize = Number(src.minSize) || 0;
+    state.minWidth = Number(src.minWidth) || 0;
+    state.month = src.month || '';
+    state.sort = src.sort || state.sort;
+    state.tagFilter = src.tagFilter || '';
+    state.metaFilter = src.metaFilter || '';
+    state.colorFilter = src.colorFilter || '';
+    const combo = src.colorCombo;
+    state.colorCombo = combo && Array.isArray(combo.include)
+      ? { include: [...combo.include], exclude: [...(Array.isArray(combo.exclude) ? combo.exclude : [])], mode: combo.mode === 'all' ? 'all' : 'any' }
+      : { include: [], exclude: [], mode: 'any' };
+    state.pageLimit = PAGE_SIZE;
+    renderTree();
+    renderCatChips();
+    renderFmtOptions();
+    applyFilters();
+    syncUrlState('replace');
+    window.scrollTo(0, 0);
   }
 
   function renderCollections() {
     const body = $('collectionsBody');
     if (!body) return;
-    const rows = state.collections.map((c, i) => `
-      <div class="collection-row" data-index="${i}">
-        <div>
-          <div class="collection-name">${escapeHtml(c.name)}</div>
-          <div class="collection-desc">${escapeHtml(snapshotText(c.filter || {}))}</div>
+    const rows = state.collections.map((c, i) => {
+      const filter = c.filter || {};
+      const count = collectionCount(filter);
+      return `<div class="collection-row" data-index="${i}">
+        <div class="collection-main">
+          <div class="collection-name">${escapeHtml(c.name)} <span class="collection-count">${count} 张</span></div>
+          <div class="collection-desc">${escapeHtml(snapshotText(filter))}</div>
         </div>
         <span class="flex-sp"></span>
         <button class="btn small primary" type="button" data-apply="${i}">应用</button>
-        <button class="btn small ghost" type="button" data-del="${i}">删除</button>
-      </div>`).join('');
+        <button class="btn small ghost" type="button" data-rename="${i}" title="修改集合名称">重命名</button>
+        <button class="btn small ghost" type="button" data-update="${i}" title="用当前筛选条件覆盖这个集合">覆盖为当前</button>
+        <button class="btn small ghost danger" type="button" data-del="${i}">删除</button>
+      </div>`;
+    }).join('');
     body.innerHTML = `
-      <div class="collection-list">${rows || '<div class="collection-empty">还没有筛选方案。调整好筛选条件后，点下面保存。</div>'}</div>
+      <p class="muted collection-note">集合保存搜索语法与筛选条件，数量按当前图库实时统计；保存后用「覆盖为当前」即可更新规则。</p>
+      <div class="collection-list">${rows || '<div class="collection-empty">还没有智能集合。调整好筛选条件后，点下面保存。</div>'}</div>
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
-        <button class="btn small primary" type="button" id="btnSaveCollection">保存当前筛选为方案</button>
+        <button class="btn small primary" type="button" id="btnSaveCollection">保存当前筛选为集合</button>
       </div>`;
     body.querySelector('#btnSaveCollection').addEventListener('click', async () => {
       const { ok, value: name } = await promptDialog({
-        title: '保存筛选方案',
-        label: '方案名称',
+        title: '保存智能集合',
+        label: '集合名称（会动态统计当前图库命中数量）',
         value: '我的筛选',
         maxLength: 30,
         okText: '保存'
@@ -493,19 +554,51 @@
       state.collections.push({ name: name.trim().slice(0, 30), filter: snapshot() });
       saveCollections();
       renderCollections();
-      toast('筛选方案已保存', 'ok');
+      toast(`智能集合「${name.trim()}」已保存`, 'ok');
     });
     body.querySelectorAll('[data-apply]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const c = state.collections[Number(btn.dataset.apply)];
         if (!c) return;
-        Object.assign(state, c.filter || {});
-        state.pageLimit = PAGE_SIZE;
-        applyFilters();
+        applyCollectionFilter(c.filter);
         closeModal('collectionsPanel');
-        syncUrlState('replace');
-        window.scrollTo(0, 0);
-        toast(`已应用筛选方案：${c.name}`, 'ok');
+        toast(`已应用智能集合：${c.name}（${collectionCount(c.filter || {})} 张）`, 'ok');
+      });
+    });
+    body.querySelectorAll('[data-rename]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const c = state.collections[Number(btn.dataset.rename)];
+        if (!c) return;
+        const { ok, value: name } = await promptDialog({
+          title: '重命名智能集合',
+          label: '集合名称',
+          value: c.name,
+          maxLength: 30,
+          okText: '保存'
+        });
+        if (!ok || !name.trim()) return;
+        c.name = name.trim().slice(0, 30);
+        saveCollections();
+        renderCollections();
+        toast('集合已重命名', 'ok');
+      });
+    });
+    body.querySelectorAll('[data-update]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const c = state.collections[Number(btn.dataset.update)];
+        if (!c) return;
+        const ok = await confirmDialog({
+          title: '覆盖集合规则',
+          message: `用当前筛选条件覆盖智能集合「${c.name}」？`,
+          detail: '只更新保存的筛选条件，不影响图片。',
+          okText: '覆盖',
+          danger: false
+        });
+        if (!ok) return;
+        c.filter = snapshot();
+        saveCollections();
+        renderCollections();
+        toast(`已更新集合「${c.name}」`, 'ok');
       });
     });
     body.querySelectorAll('[data-del]').forEach((btn) => {
@@ -515,8 +608,8 @@
         if (!c) return;
         // 与主页面其它删除操作一样使用站内确认框（原生 confirm 在移动端样式不统一）
         const delOk = await confirmDialog({
-          title: '删除筛选方案',
-          message: `删除筛选方案「${c.name}」？`,
+          title: '删除智能集合',
+          message: `删除智能集合「${c.name}」？`,
           detail: '只会删掉这条保存的筛选条件，不影响图片。',
           okText: '删除',
           danger: true
@@ -2245,6 +2338,578 @@
   }
 
   /* ================================================================
+   * 新增功能：批量以图搜源（SauceNAO）
+   * ----------------------------------------------------------------
+   * 后端串行限速检索并持久化结果到 manager/.local/reverse-search.json；
+   * 前端轮询进度、展示候选，可单条写回或按阈值批量写回标注。
+   * ================================================================ */
+  let batchSource = { snapshot: null, polling: null, applied: new Set(), applying: false, lastListSig: '' };
+
+  function batchSourcePaths(scope) {
+    if (scope === 'selected') return [...state.selected];
+    if (scope === 'untagged') return state.lib.filter((r) => !r.status || r.status === 'empty').map((r) => r.rel);
+    return state.lib.map((r) => r.rel);
+  }
+
+  function refreshBatchSourceScopeLabels(resetDefault) {
+    const sel = $('batchSourceScope');
+    if (!sel) return;
+    const selected = state.selected.size;
+    const filtered = state.lib.length;
+    const untagged = state.lib.filter((r) => !r.status || r.status === 'empty').length;
+    const labels = {
+      selected: `选中的图片（${selected}）`,
+      filtered: `当前筛选结果（${filtered}）`,
+      untagged: `当前筛选中的未标注图片（${untagged}）`
+    };
+    [...sel.options].forEach((o) => { o.textContent = labels[o.value] || o.textContent; });
+    if (resetDefault) sel.value = selected ? 'selected' : 'filtered';
+  }
+
+  function stopBatchSourcePolling() {
+    if (batchSource.polling) { clearInterval(batchSource.polling); batchSource.polling = null; }
+  }
+
+  function startBatchSourcePolling() {
+    if (batchSource.polling) return;
+    batchSource.polling = setInterval(async () => {
+      try {
+        const snap = await api('/api/provenance/batch/status');
+        renderBatchSourceSnapshot(snap);
+        if (!snap.running) stopBatchSourcePolling();
+      } catch (e) {
+        stopBatchSourcePolling();
+      }
+    }, 1000);
+  }
+
+  function batchSourceRowHtml(it, rowMap) {
+    const row = rowMap.get(it.rel) || {};
+    const v = row.mtime ? `&v=${Math.round(row.mtime)}` : '';
+    const status = it.status;
+    const results = Array.isArray(it.results) ? it.results : [];
+    let tag = '';
+    if (status === 'pending') tag = '<span class="batch-src-status">等待</span>';
+    else if (status === 'running') tag = '<span class="batch-src-status run">检索中…</span>';
+    else if (status === 'error') tag = `<span class="batch-src-status err" title="${escapeHtml(it.error || '')}">失败</span>`;
+    else if (status === 'cached') {
+      tag = it.best
+        ? `<span class="batch-src-status ok">缓存命中 ${escapeHtml(Number(it.best.similarity || 0).toFixed(1))}%</span>`
+        : '<span class="batch-src-status">缓存 · 无结果</span>';
+    } else if (status === 'done') {
+      tag = it.best
+        ? `<span class="batch-src-status ok">命中 ${escapeHtml(Number(it.best.similarity || 0).toFixed(1))}%</span>`
+        : '<span class="batch-src-status">无结果</span>';
+    }
+    let meta = '';
+    let actions = '';
+    if (results.length) {
+      const best = results[0];
+      const linkUrl = safeHttpUrl(best.sourceUrl);
+      const options = results.map((r, i) =>
+        `<option value="${i}">${escapeHtml(Number(r.similarity || 0).toFixed(1))}% · ${escapeHtml(r.creator || '未知作者')} · ${escapeHtml(r.sourceLabel || r.platform || '无来源')}</option>`
+      ).join('');
+      meta = `<div class="batch-src-meta">
+        <span>${escapeHtml(best.creator || '未知作者')}</span>
+        ${linkUrl ? `<a class="batch-src-link" href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener">${escapeHtml(best.sourceLabel || linkUrl)}</a>` : ''}
+        ${best.title ? `<span title="${escapeHtml(best.title)}">${escapeHtml(String(best.title).slice(0, 60))}</span>` : ''}
+        ${best.characters ? `<span>${escapeHtml(String(best.characters).slice(0, 50))}</span>` : ''}
+      </div>`;
+      const isApplied = batchSource.applied.has(it.rel);
+      actions = `<div class="batch-src-actions">
+        <select class="mini-select" data-batch-result-select="${escapeHtml(it.rel)}" title="选择要写回的候选结果">${options}</select>
+        <button class="btn small primary" type="button" data-batch-apply="${escapeHtml(it.rel)}" ${isApplied || batchSource.applying ? 'disabled' : ''}>${isApplied ? '已写回' : '写回'}</button>
+      </div>`;
+    } else if (status === 'error') {
+      meta = `<div class="batch-src-meta"><span class="batch-src-status err">${escapeHtml(it.error || '检索失败')}</span></div>`;
+    }
+    return `<div class="batch-src-row" data-rel="${escapeHtml(it.rel)}">
+      <img loading="lazy" src="/api/thumb?p=${encodeURIComponent(it.rel)}&w=120${v}" alt="" />
+      <div class="batch-src-main">
+        <div class="batch-src-name" title="${escapeHtml(it.rel)}">${escapeHtml(row.name || String(it.rel || '').split('/').pop() || it.rel)}</div>
+        <div class="batch-src-meta">${tag}${meta ? meta.replace('<div class="batch-src-meta">', '').replace(/<\/div>$/, '') : ''}</div>
+      </div>
+      ${actions}
+    </div>`;
+  }
+
+  function renderBatchSourceSnapshot(snap, forceList = false) {
+    if (!snap) return;
+    batchSource.snapshot = snap;
+    const total = Number(snap.total) || 0;
+    const done = Number(snap.done) || 0;
+    const items = Array.isArray(snap.items) ? snap.items : [];
+    $('batchSourceMeta').textContent = total
+      ? `${done}/${total} · 命中 ${snap.matched || 0} · 无结果 ${snap.noResult || 0} · 失败 ${snap.failed || 0}${snap.cached ? ` · 缓存 ${snap.cached}` : ''}`
+      : '';
+    const prog = $('batchSourceProgress');
+    if (total) {
+      prog.hidden = false;
+      $('batchSourceProgressFill').style.width = `${Math.round(done / total * 100)}%`;
+      const bits = [snap.phase || ''];
+      if (snap.current) bits.push(String(snap.current).split('/').pop());
+      if (snap.stopRequested && snap.running) bits.push('停止中…');
+      $('batchSourceProgressText').textContent = bits.filter(Boolean).join(' · ');
+    } else {
+      prog.hidden = true;
+    }
+    $('btnBatchSourceStart').disabled = !!snap.running || batchSource.applying;
+    $('btnBatchSourceStop').hidden = !snap.running;
+    $('btnBatchSourceStop').disabled = !!snap.stopRequested;
+    const candidates = items.filter((it) => it.best && !batchSource.applied.has(it.rel)).length;
+    $('btnBatchSourceApplyAll').hidden = !candidates || !!snap.running || batchSource.applying;
+    $('btnBatchSourceApplyAll').textContent = `按阈值写回（${candidates} 张未写回）`;
+
+    const sig = JSON.stringify([
+      items.map((it) => [it.rel, it.status, it.best ? it.best.similarity : 0, it.error || '']),
+      [...batchSource.applied],
+      batchSource.applying
+    ]);
+    if (!forceList && sig === batchSource.lastListSig) return;
+    batchSource.lastListSig = sig;
+    const box = $('batchSourceList');
+    if (!items.length) {
+      box.innerHTML = '<div class="batch-src-empty">选择检索范围后点击「开始检索」。</div>';
+      return;
+    }
+    const rowMap = new Map();
+    for (const r of state.libAll) rowMap.set(r.rel, r);
+    const prevScroll = box.scrollTop;
+    const limit = 400;
+    box.innerHTML = items.slice(0, limit).map((it) => batchSourceRowHtml(it, rowMap)).join('') +
+      (items.length > limit ? `<div class="batch-src-more">仅显示前 ${limit} 项（共 ${items.length} 项），其余结果仍可批量写回</div>` : '');
+    box.scrollTop = prevScroll;
+  }
+
+  /** 调服务端写回一组结果（[{rel, index}]），标记已写回并返回统计 */
+  async function applyBatchSourceEntries(entries) {
+    const r = await api('/api/provenance/batch/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: entries }),
+      timeoutMs: 180000
+    });
+    const resList = r.items || [];
+    const failed = [];
+    entries.forEach((entry, i) => {
+      const item = resList[i];
+      if (item && item.ok) batchSource.applied.add(entry.rel);
+      else failed.push({ rel: entry.rel, error: item && item.error ? item.error : '写回失败' });
+    });
+    return { updated: Number(r.updated) || 0, failed };
+  }
+
+  async function applyBatchSourceSingle(entries) {
+    if (!entries.length || batchSource.applying) return;
+    batchSource.applying = true;
+    renderBatchSourceSnapshot(batchSource.snapshot, true);
+    try {
+      const { updated, failed } = await applyBatchSourceEntries(entries);
+      if (failed.length) toast(`写回完成：更新 ${updated} 张，失败 ${failed.length} 张（${failed[0].error}）`, 'warn');
+      else toast(updated ? `已写回标注 ${updated} 张` : '这些字段已存在，未产生修改', 'ok');
+      await refreshLibrary().catch(() => {});
+    } catch (e) {
+      toast(`写回失败：${e.message}`, 'err');
+    } finally {
+      batchSource.applying = false;
+      renderBatchSourceSnapshot(batchSource.snapshot, true);
+    }
+  }
+
+  async function startBatchSource() {
+    if (!$('batchSourceScope')) return;
+    if (!state.libAll.length) await refreshLibrary().catch(() => {});
+    const scope = $('batchSourceScope').value;
+    const paths = batchSourcePaths(scope);
+    if (!paths.length) return toast('所选范围内没有图片', 'warn');
+    const delay = Number($('batchSourceDelay').value) || 7500;
+    const skipCached = $('batchSourceSkipCached').checked;
+    const minutes = Math.max(1, Math.ceil(paths.length * delay / 60000));
+    const ok = await confirmDialog({
+      title: '开始批量以图搜源',
+      message: `将把 ${paths.length} 张图片上传到 SauceNAO 检索（外部服务）。`,
+      detail: `匿名接口有频率限制，串行请求约每 ${(delay / 1000).toFixed(delay % 1000 ? 1 : 0)} 秒一张，预计至少 ${minutes} 分钟。可随时停止；已完成的结果会保存，下次自动跳过。`,
+      okText: '开始检索',
+      danger: false
+    });
+    if (!ok) return;
+    $('btnBatchSourceStart').disabled = true;
+    try {
+      const r = await api('/api/provenance/batch/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, skipCached, delay }),
+        timeoutMs: 60000
+      });
+      batchSource.applied.clear();
+      batchSource.lastListSig = '';
+      renderBatchSourceSnapshot(r, true);
+      if (r.running) startBatchSourcePolling();
+      toast(r.pending ? `开始检索 ${r.total} 张（缓存 ${r.cached}，待检索 ${r.pending}）` : `全部命中缓存（${r.total} 张）`, 'ok');
+    } catch (e) {
+      $('btnBatchSourceStart').disabled = false;
+      toast(e.message, 'err');
+    }
+  }
+
+  async function stopBatchSource() {
+    try {
+      const r = await api('/api/provenance/batch/stop', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+      });
+      renderBatchSourceSnapshot(r);
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function applyBatchSourceThreshold() {
+    const snap = batchSource.snapshot;
+    if (!snap) return;
+    const min = Number($('batchSourceMin').value) || 85;
+    const targets = (snap.items || []).filter((it) =>
+      it.best && Number(it.best.similarity || 0) >= min && !batchSource.applied.has(it.rel));
+    if (!targets.length) return toast(`没有相似度 ≥ ${min}% 且尚未写回的结果`, 'warn');
+    const ok = await confirmDialog({
+      title: '按阈值写回标注',
+      message: `将把 ${targets.length} 张（相似度 ≥ ${min}%）的检索结果写回标注。`,
+      detail: '只补充空白的作者 / 来源 / 平台 / 标题 / 描述，并在备注追加检索证据；已有内容不会被覆盖。',
+      okText: '写回',
+      danger: false
+    });
+    if (!ok) return;
+    batchSource.applying = true;
+    renderBatchSourceSnapshot(snap, true);
+    let updated = 0;
+    const failed = [];
+    try {
+      for (let i = 0; i < targets.length; i += 200) {
+        const chunk = targets.slice(i, i + 200).map((it) => ({ rel: it.rel, index: 0 }));
+        const part = await applyBatchSourceEntries(chunk);
+        updated += part.updated;
+        failed.push(...part.failed);
+      }
+      toast(`已写回 ${updated} 张标注${failed.length ? `，失败 ${failed.length} 张` : ''}`, failed.length ? 'warn' : 'ok');
+    } catch (e) {
+      toast(`写回失败：${e.message}`, 'err');
+    } finally {
+      batchSource.applying = false;
+      await refreshLibrary().catch(() => {});
+      renderBatchSourceSnapshot(batchSource.snapshot, true);
+    }
+  }
+
+  async function openBatchSourcePanel() {
+    refreshBatchSourceScopeLabels(true);
+    $('batchSourceList').innerHTML = '<div class="batch-src-empty">读取任务状态…</div>';
+    $('batchSourceProgress').hidden = true;
+    $('batchSourceMeta').textContent = '';
+    $('btnBatchSourceStop').hidden = true;
+    $('btnBatchSourceStop').disabled = false;
+    $('btnBatchSourceApplyAll').hidden = true;
+    $('btnBatchSourceStart').disabled = false;
+    batchSource.lastListSig = '';
+    openModal('batchSourcePanel');
+    try {
+      const snap = await api('/api/provenance/batch/status');
+      renderBatchSourceSnapshot(snap, true);
+      if (snap.running) startBatchSourcePolling();
+    } catch (e) {
+      $('batchSourceList').innerHTML = `<div class="batch-src-empty">读取任务状态失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  if ($('btnBatchSource')) {
+    $('btnBatchSource').addEventListener('click', () => {
+      openBatchSourcePanel().catch((e) => toast(e.message, 'err'));
+    });
+  }
+  if ($('btnBatchSourceStart')) $('btnBatchSourceStart').addEventListener('click', () => startBatchSource());
+  if ($('btnBatchSourceStop')) $('btnBatchSourceStop').addEventListener('click', () => stopBatchSource());
+  if ($('btnBatchSourceApplyAll')) $('btnBatchSourceApplyAll').addEventListener('click', () => applyBatchSourceThreshold());
+  if ($('batchSourceList')) {
+    $('batchSourceList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-batch-apply]');
+      if (!btn) return;
+      const row = btn.closest('.batch-src-row');
+      const sel = row && row.querySelector('[data-batch-result-select]');
+      const index = sel ? Number(sel.value) || 0 : 0;
+      applyBatchSourceSingle([{ rel: btn.dataset.batchApply, index }]);
+    });
+  }
+  if (typeof onModalClose === 'function') {
+    onModalClose('batchSourcePanel', () => stopBatchSourcePolling());
+  }
+
+  /* ================================================================
+   * 新增功能：反查库内（拖入 / 粘贴 / URL 任意图片找库内重复与相似）
+   * ----------------------------------------------------------------
+   * 复用查重指纹与判定，由服务端 /api/similar/query 与 /api/similar/query-url 计算；
+   * 图片只在本机处理（URL 由本机服务端下载），不发送到外部服务。
+   * ================================================================ */
+  let queryState = {
+    threshold: 5, source: null, previewUrl: '', target: null,
+    exact: [], similar: [], busy: false, error: ''
+  };
+
+  function queryResultRows() {
+    return [...queryState.exact, ...queryState.similar].map((r) => ({
+      ...r, category: r.category || categoryOfRel(r.rel)
+    }));
+  }
+
+  function setQueryPreviewUrl(url) {
+    if (queryState.previewUrl && queryState.previewUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(queryState.previewUrl); } catch (e) { /* 忽略 */ }
+    }
+    queryState.previewUrl = url || '';
+  }
+
+  function queryGroupHtml(label, list, isExact) {
+    if (!list.length) return '';
+    return `<div class="dup-group">
+      <div class="dup-group-title"><span class="tag">${escapeHtml(label)}</span> ${list.length} 张</div>
+      <div class="dup-row">${list.map((it) => `
+        <div class="dup-item" data-rel="${escapeHtml(it.rel)}">
+          <img loading="lazy" src="/api/thumb?p=${encodeURIComponent(it.rel)}&w=264&v=${Math.round(it.mtime || 0)}"
+            alt="${escapeHtml(it.name || it.rel)}" tabindex="0" role="button" title="点击预览大图" />
+          <div class="dup-item-actions"><span class="tag ${isExact ? 'ok' : 'dup'}">${escapeHtml(similarViaLabel(it))}</span></div>
+          <div class="name" title="${escapeHtml(it.rel)}">${escapeHtml(it.name || it.rel)}</div>
+          <div class="muted">${it.w && it.h ? `${it.w}×${it.h} · ` : ''}${escapeHtml(it.sizeText || '')}</div>
+        </div>`).join('')}</div></div>`;
+  }
+
+  function bindQueryResultEvents() {
+    const box = $('queryResult');
+    if (!box) return;
+    const rows = queryResultRows();
+    box.querySelectorAll('.dup-item img').forEach((img) => {
+      const item = img.closest('.dup-item');
+      const open = () => openLightbox(item.dataset.rel, { rows });
+      img.addEventListener('click', open);
+      img.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      });
+    });
+  }
+
+  function renderQueryPanel() {
+    const box = $('queryResult');
+    if (!box) return;
+    const t = queryState.target;
+    const total = queryState.exact.length + queryState.similar.length;
+    $('queryMeta').textContent = queryState.busy
+      ? '反查中…'
+      : queryState.error
+        ? '反查失败'
+        : (t ? `${total} 个结果（完全相同 ${queryState.exact.length} · 相似 ${queryState.similar.length}）` : '');
+    $('btnQueryCopy').disabled = queryState.busy || total === 0;
+
+    let html = '';
+    if (t || queryState.busy) {
+      const target = t || { name: queryState.source && (queryState.source.name || queryState.source.url) || '查询图片' };
+      html += `<div class="sim-target">
+        ${queryState.previewUrl ? `<img src="${escapeHtml(queryState.previewUrl)}" alt="${escapeHtml(target.name || '')}" />` : ''}
+        <div class="sim-target-info">
+          <div class="sim-target-name">${escapeHtml(target.name || '查询图片')}</div>
+          <div class="muted">${target.w && target.h ? `${target.w}×${target.h} · ` : ''}${escapeHtml(target.sizeText || (target.size ? fmtSize(target.size) : ''))}${target.md5 ? ` · MD5 ${escapeHtml(String(target.md5).slice(0, 8))}…` : ''}</div>
+          <div class="muted">${queryState.busy ? '正在计算指纹并与全库比对…' : '比对方式：MD5 完全重复 + 感知哈希 / 局部裁切 / 同图异字'}</div>
+        </div>
+      </div>`;
+    }
+    if (queryState.busy) {
+      html += '<div class="query-busy"><div class="skeleton" style="width:38px;height:38px;border-radius:50%"></div><span>正在与全库指纹比对…</span></div>';
+    } else if (queryState.error) {
+      html += `<div class="query-error">反查失败：${escapeHtml(queryState.error)}</div>`;
+    } else if (!t) {
+      html += '<div class="empty">还没有选择查询图片。拖入图片、粘贴剪贴板图片、选择文件或输入图片 URL 开始反查。</div>';
+    } else if (!total) {
+      html += '<div class="empty">库内没有找到与这张图完全相同或相似的图片</div>';
+    } else {
+      html += queryGroupHtml('完全相同（字节级相同）', queryState.exact, true) +
+        queryGroupHtml('相似图片', queryState.similar, false);
+    }
+    box.innerHTML = html;
+    bindQueryResultEvents();
+  }
+
+  function applyQueryResponse(r) {
+    queryState.busy = false;
+    queryState.error = '';
+    queryState.target = {
+      ...(r.target || {}),
+      sizeText: (r.target && r.target.sizeText) || ((r.target && r.target.size) ? fmtSize(r.target.size) : '')
+    };
+    queryState.exact = r.exact || [];
+    queryState.similar = r.similar || [];
+    renderQueryPanel();
+  }
+
+  async function runQueryByFile(file) {
+    if (!file) return;
+    const okType = (file.type || '').startsWith('image/') ||
+      /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif)$/i.test(file.name || '');
+    if (!okType) return toast('请选择图片文件（jpg / png / gif / webp / avif 等）', 'warn');
+    setQueryPreviewUrl(URL.createObjectURL(file));
+    queryState.source = { kind: 'file', file, name: file.name || 'query-image' };
+    queryState.busy = true;
+    queryState.error = '';
+    queryState.exact = [];
+    queryState.similar = [];
+    queryState.target = {
+      name: file.name || 'query-image',
+      size: file.size || 0,
+      sizeText: file.size ? fmtSize(file.size) : ''
+    };
+    renderQueryPanel();
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name || 'query-image');
+      fd.append('threshold', String(queryState.threshold));
+      fd.append('name', file.name || 'query-image');
+      const r = await api('/api/similar/query', { method: 'POST', body: fd, timeoutMs: 180000 });
+      applyQueryResponse(r);
+    } catch (e) {
+      queryState.busy = false;
+      queryState.error = e.message;
+      renderQueryPanel();
+    }
+  }
+
+  async function runQueryByUrl(raw) {
+    const url = String(raw || '').trim();
+    if (!url) return toast('请输入图片 URL', 'warn');
+    let u;
+    try { u = new URL(url); } catch (e) { return toast('URL 格式不正确', 'warn'); }
+    if (!['http:', 'https:'].includes(u.protocol)) return toast('仅支持 http / https URL', 'warn');
+    setQueryPreviewUrl(url);
+    queryState.source = { kind: 'url', url, name: 'URL 图片' };
+    queryState.busy = true;
+    queryState.error = '';
+    queryState.exact = [];
+    queryState.similar = [];
+    queryState.target = { name: 'URL 图片', size: 0, sizeText: '' };
+    renderQueryPanel();
+    try {
+      const r = await api('/api/similar/query-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, threshold: queryState.threshold }),
+        timeoutMs: 180000
+      });
+      applyQueryResponse(r);
+    } catch (e) {
+      queryState.busy = false;
+      queryState.error = e.message;
+      renderQueryPanel();
+    }
+  }
+
+  function openQueryPanel() {
+    setQueryPreviewUrl('');
+    queryState = {
+      threshold: Number(state.cfg && state.cfg.dedup && state.cfg.dedup.hammingThreshold) || 5,
+      source: null, previewUrl: '', target: null, exact: [], similar: [], busy: false, error: ''
+    };
+    if ($('queryThreshold')) $('queryThreshold').innerHTML = similarThresholdOptions(queryState.threshold);
+    if ($('queryUrlInput')) $('queryUrlInput').value = '';
+    if ($('queryFileInput')) $('queryFileInput').value = '';
+    $('queryMeta').textContent = '';
+    $('btnQueryCopy').disabled = true;
+    renderQueryPanel();
+    openModal('queryPanel');
+  }
+
+  if ($('btnQueryLibrary')) {
+    $('btnQueryLibrary').addEventListener('click', () => openQueryPanel());
+  }
+  if ($('queryDrop')) {
+    const drop = $('queryDrop');
+    drop.addEventListener('click', () => $('queryFileInput').click());
+    drop.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('queryFileInput').click(); }
+    });
+    drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      drop.classList.remove('dragover');
+      const files = [...((e.dataTransfer && e.dataTransfer.files) || [])];
+      const img = files.find((f) => (f.type || '').startsWith('image/') ||
+        /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif)$/i.test(f.name || ''));
+      if (img) { runQueryByFile(img); return; }
+      const text = [
+        e.dataTransfer && e.dataTransfer.getData('text/uri-list'),
+        e.dataTransfer && e.dataTransfer.getData('text/plain')
+      ].filter(Boolean).join('\n');
+      const url = text.split(/\r?\n/).map((x) => x.trim()).find((x) => /^https?:\/\//i.test(x));
+      if (url) {
+        if ($('queryUrlInput')) $('queryUrlInput').value = url;
+        runQueryByUrl(url);
+      } else {
+        toast('没有识别到图片文件或图片 URL', 'warn');
+      }
+    });
+  }
+  if ($('btnQueryPick')) {
+    $('btnQueryPick').addEventListener('click', (e) => { e.stopPropagation(); $('queryFileInput').click(); });
+  }
+  if ($('queryFileInput')) {
+    $('queryFileInput').addEventListener('change', () => {
+      const f = $('queryFileInput').files && $('queryFileInput').files[0];
+      if (f) runQueryByFile(f);
+      $('queryFileInput').value = '';
+    });
+  }
+  if ($('btnQueryUrl')) {
+    $('btnQueryUrl').addEventListener('click', () => runQueryByUrl($('queryUrlInput') && $('queryUrlInput').value));
+  }
+  if ($('queryUrlInput')) {
+    $('queryUrlInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); runQueryByUrl($('queryUrlInput').value); }
+    });
+  }
+  if ($('queryThreshold')) {
+    $('queryThreshold').addEventListener('change', () => {
+      queryState.threshold = Number($('queryThreshold').value) || 5;
+      if (queryState.source && queryState.source.kind === 'file') runQueryByFile(queryState.source.file);
+      else if (queryState.source && queryState.source.kind === 'url') runQueryByUrl(queryState.source.url);
+      else renderQueryPanel();
+    });
+  }
+  if ($('btnQueryCopy')) {
+    $('btnQueryCopy').addEventListener('click', async () => {
+      const rels = queryResultRows().map((r) => r.rel);
+      if (!rels.length) return;
+      try {
+        const { text } = await api('/api/links/export', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: rels, linkType: state.linkType, format: 'txt' })
+        });
+        await copyText(text);
+        toast(`已复制 ${rels.length} 条结果链接`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  }
+  // 反查面板打开时：Ctrl+V 粘贴剪贴板图片或图片 URL 直接反查
+  document.addEventListener('paste', (e) => {
+    const panel = $('queryPanel');
+    if (!panel || panel.hidden) return;
+    if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+    const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+    const img = files.find((f) => (f.type || '').startsWith('image/') ||
+      /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif)$/i.test(f.name || ''));
+    if (img) { e.preventDefault(); runQueryByFile(img); return; }
+    const text = ((e.clipboardData && e.clipboardData.getData('text/plain')) || '').trim();
+    if (/^https?:\/\/\S+$/i.test(text)) {
+      e.preventDefault();
+      if ($('queryUrlInput')) $('queryUrlInput').value = text;
+      runQueryByUrl(text);
+    }
+  });
+  if (typeof onModalClose === 'function') {
+    onModalClose('queryPanel', () => setQueryPreviewUrl(''));
+  }
+
+  /* ================================================================
    * 新增功能三：图片原位替换（保持链接不变，旧图可回滚）
    * ================================================================ */
   let replaceState = { rel: '', fromLightbox: false, busy: false, history: [] };
@@ -2495,9 +3160,11 @@
       <div class="search-syntax-title">搜索语法（多个条件用空格分隔，同时满足；条件前加 - 表示排除）</div>
       <div class="search-syntax-grid">
         <code>tag:标签</code><code>author:作者</code><code>platform:平台</code><code>source:域名/来源</code>
-        <code>dir:目录前缀</code><code>title:标题</code><code>size:&gt;5mb</code><code>w:&gt;=1920</code>
-        <code>h:&gt;=1080</code><code>fmt:png</code><code>is:untagged</code><code>is:no-author</code>
-        <code>-tag:排除词</code><code>"带空格 关键词"</code>
+        <code>dir:目录前缀</code><code>title:标题</code><code>name:文件名</code><code>theme:表情包主题</code>
+        <code>size:&gt;5mb</code><code>w:&gt;=1920</code><code>h:&gt;=1080</code>
+        <code>ratio:16:9</code><code>ratio:&gt;1.5</code><code>color:蓝色</code><code>color:#66ccff</code>
+        <code>month:2026-12</code><code>year:2026</code><code>fmt:png</code><code>is:untagged</code>
+        <code>is:no-author</code><code>is:no-description</code><code>-tag:排除词</code><code>"带空格 关键词"</code>
       </div>
     </div>`;
     box.innerHTML = histHtml + syntaxHtml;

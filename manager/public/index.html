@@ -414,6 +414,9 @@
                   <button class="menu-item" id="btnMeta" type="button" title="作者与出处标注：未选择时作用于当前筛选结果">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-info"></use></svg><span>批量作者/出处…</span>
                   </button>
+                  <button class="menu-item" id="btnBatchSource" type="button" title="批量上传到 SauceNAO 检索作者/出处，支持断点续跑与一键写回">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg><span>批量以图搜源…</span>
+                  </button>
                   <button class="menu-item" id="btnTagManager" type="button" title="查看/重命名/合并标签，给选中图片批量加标签">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-filter"></use></svg><span>标签管理…</span>
                   </button>
@@ -435,7 +438,7 @@
                 </div>
               </details>
               <details class="toolbar-menu" id="toolsMenu">
-                <summary class="btn small ghost toolbar-menu-btn" title="链接体检、时间线与筛选方案">
+                <summary class="btn small ghost toolbar-menu-btn" title="健康体检、链接体检、时间线、反查库内与智能集合">
                   <svg class="icon sm" aria-hidden="true"><use href="#i-bolt"></use></svg>
                   <span>工具</span>
                   <svg class="icon sm menu-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
@@ -450,8 +453,11 @@
                   <button class="menu-item" id="btnTimeline" type="button" title="按月份浏览时间线">
                     <svg class="icon sm" aria-hidden="true"><use href="#i-clock"></use></svg><span>时间线</span>
                   </button>
-                  <button class="menu-item" id="btnCollections" type="button" title="保存或应用常用筛选方案">
-                    <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>筛选方案</span>
+                  <button class="menu-item" id="btnQueryLibrary" type="button" title="拖入 / 粘贴 / URL 一张外部图片，反查库内是否已有重复或相似图片">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg><span>反查库内…</span>
+                  </button>
+                  <button class="menu-item" id="btnCollections" type="button" title="保存或应用智能集合（动态筛选条件）">
+                    <svg class="icon sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>智能集合</span>
                   </button>
                 </div>
               </details>
@@ -1050,6 +1056,59 @@
     </div>
   </div>
 
+  <!-- ============ 弹窗：批量以图搜源 ============ -->
+  <div class="modal" id="batchSourcePanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="batchSourceTitle">
+      <div class="modal-head">
+        <h3 id="batchSourceTitle">批量以图搜源 <span class="muted" id="batchSourceMeta"></span></h3>
+        <button class="icon-btn" data-close="batchSourcePanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="muted source-note">会把所选图片上传到 saucenao.com 检索作者 / 出处（外部服务，仅在你点击「开始检索」后发生）。匿名接口有频率限制，按设定间隔串行请求；结果保存在本地 reverse-search.json，支持断点续跑。</p>
+        <div class="batch-source-controls">
+          <label class="inline-field">检索范围
+            <select id="batchSourceScope" class="mini-select">
+              <option value="selected">选中的图片</option>
+              <option value="filtered">当前筛选结果</option>
+              <option value="untagged">当前筛选中的未标注图片</option>
+            </select>
+          </label>
+          <label class="inline-field">请求间隔
+            <select id="batchSourceDelay" class="mini-select">
+              <option value="6000">6 秒</option>
+              <option value="7500" selected>7.5 秒（推荐）</option>
+              <option value="10000">10 秒</option>
+            </select>
+          </label>
+          <label class="inline-field">写回阈值
+            <select id="batchSourceMin" class="mini-select">
+              <option value="85" selected>≥ 85%</option>
+              <option value="90">≥ 90%</option>
+              <option value="95">≥ 95%</option>
+            </select>
+          </label>
+          <label class="opt-check inline"><input type="checkbox" id="batchSourceSkipCached" checked /><span>跳过已检索（断点续跑）</span></label>
+          <span class="flex-sp"></span>
+          <button class="btn small primary" id="btnBatchSourceStart" type="button">开始检索</button>
+          <button class="btn small ghost" id="btnBatchSourceStop" type="button" hidden>停止</button>
+          <button class="btn small" id="btnBatchSourceApplyAll" type="button" hidden>按阈值写回</button>
+        </div>
+        <div class="batch-source-progress" id="batchSourceProgress" hidden>
+          <div class="batch-progress-track"><div class="batch-progress-fill" id="batchSourceProgressFill"></div></div>
+          <span class="muted" id="batchSourceProgressText"></span>
+        </div>
+        <div class="batch-source-list" id="batchSourceList"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="batchSourceHint">写回只补充空白的作者 / 来源 / 平台 / 标题 / 描述，并在备注追加检索证据；结果以本地记录为准。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="batchSourcePanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ============ 弹窗：随机图 API ============ -->
   <div class="modal" id="randomApiPanel" hidden>
     <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="randomApiTitle">
@@ -1146,6 +1205,46 @@
     </div>
   </div>
 
+  <!-- ============ 弹窗：反查库内（任意图片找相似/重复） ============ -->
+  <div class="modal" id="queryPanel" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="queryTitle">
+      <div class="modal-head">
+        <h3 id="queryTitle">反查库内 <span class="muted" id="queryMeta"></span></h3>
+        <button class="icon-btn" data-close="queryPanel" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="muted source-note">拖入 / 粘贴一张图片或输入图片 URL，在库内查找完全重复与相似图片（复用查重引擎：MD5 / 感知哈希 / 局部裁切 / 同图异字）。图片只在本机计算指纹，不会上传到外部服务。</p>
+        <div class="query-drop" id="queryDrop" role="button" tabindex="0" aria-label="拖入、粘贴或选择要反查的图片">
+          <input type="file" id="queryFileInput" accept="image/*" hidden />
+          <div class="query-drop-inner">
+            <svg class="icon sm" aria-hidden="true"><use href="#i-search"></use></svg>
+            <span>把图片拖到这里，或 <button class="btn small ghost" id="btnQueryPick" type="button">选择图片</button>；也可直接 <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴剪贴板图片</span>
+          </div>
+        </div>
+        <div class="query-url-row">
+          <input type="url" id="queryUrlInput" class="search" placeholder="或输入图片 URL（http / https）" autocomplete="off" />
+          <button class="btn small primary" id="btnQueryUrl" type="button">反查 URL</button>
+        </div>
+        <div class="query-controls">
+          <label class="inline-field">相似阈值
+            <select id="queryThreshold" class="mini-select"></select>
+          </label>
+          <span class="muted">阈值越小越严格</span>
+          <span class="flex-sp"></span>
+          <button class="btn small ghost" id="btnQueryCopy" type="button" disabled>复制结果链接</button>
+        </div>
+        <div id="queryResult"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted" id="queryHint">结果点击缩略图可打开大图；URL 方式由本机服务端下载后计算指纹。</span>
+        <span class="flex-sp"></span>
+        <button class="btn ghost" data-close="queryPanel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ============ 弹窗：替换图片 ============ -->
   <div class="modal" id="replacePanel" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="replaceTitle">
@@ -1178,11 +1277,11 @@
     </div>
   </div>
 
-  <!-- ============ 弹窗：筛选方案 ============ -->
+  <!-- ============ 弹窗：智能集合（筛选方案） ============ -->
   <div class="modal" id="collectionsPanel" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="collectionsTitle">
       <div class="modal-head">
-        <h3 id="collectionsTitle">筛选方案</h3>
+        <h3 id="collectionsTitle">智能集合</h3>
         <span class="flex-sp"></span>
         <button class="icon-btn" data-close="collectionsPanel" type="button" aria-label="关闭">
           <svg class="icon"><use href="#i-close"></use></svg>
